@@ -1737,6 +1737,57 @@ class LocalDbService {
     });
   }
 
+  /// Saves [edited] over the saved bill with the same id (Push to cart, then
+  /// Close Bill), in one transaction: the stored bill's units go back into
+  /// stock, the edited lines come out, and the row is rewritten — its id,
+  /// number and date as [edited] carries them (the original's) — marked
+  /// for upload as a newer revision. Throws if the bill was deleted
+  /// meanwhile, so nothing is written.
+  static Future<void> replaceTransaction(TransactionRecord edited) async {
+    final database = await db;
+    await database.transaction((txn) async {
+      // The stored row, read inside the transaction, is what gets undone:
+      // never a copy held in the screen that may be out of date.
+      final rows = await txn.query(
+        'transactions',
+        where: 'id = ? AND deleted = 0',
+        whereArgs: [edited.id],
+        limit: 1,
+      );
+      if (rows.isEmpty) {
+        throw StateError('This bill was deleted, so it can no longer be saved');
+      }
+      final stored = TransactionRecord.fromMap(rows.first);
+      final rev = (rows.first['rev'] as num?)?.toInt() ?? 0;
+      await _restoreStockForTransaction(txn, stored);
+      await _writeTransactionRow(txn, edited);
+      // The REPLACE above rebuilt the row with rev 0; carry it on instead,
+      // so a push of the old version still in flight can't mark this one
+      // as uploaded.
+      await txn.update(
+        'transactions',
+        {'synced': 0, 'rev': rev + 1},
+        where: 'id = ?',
+        whereArgs: [edited.id],
+      );
+      // Only when the edit changed who the bill is for: an unchanged
+      // name-only customer would be added again on every save (customers are
+      // matched by phone). A blank is '' in the stored row, null in [edited].
+      final editedName = edited.customerName ?? '';
+      final editedPhone = edited.customerPhone ?? '';
+      final customerChanged =
+          editedName != (stored.customerName ?? '') ||
+          editedPhone != (stored.customerPhone ?? '');
+      if (editedName.isNotEmpty && customerChanged) {
+        await _upsertCustomerByPhone(
+          txn,
+          name: editedName,
+          phone: edited.customerPhone,
+        );
+      }
+    });
+  }
+
   /// Edits the payment method and/or tax of an already-saved bill. A plain
   /// row update — no stock movement — marked unsynced with a rev bump so it
   /// pushes to the cloud like any other local edit. Moving off hybrid clears
@@ -1893,9 +1944,24 @@ class LocalDbService {
         ))
           r['id'] as String,
       };
+      // Nor overwrite a bill changed here whose change hasn't been pushed yet
+      // (Push to cart, the payment/tax edit, clearing credit): the cloud's
+      // copy is the older one, and taking it would undo the change while
+      // any stock it moved stays moved. The push that follows sends it up,
+      // as the product, variant and customer merges already do.
+      final pendingEdits = {
+        for (final r in await txn.query(
+          'transactions',
+          columns: ['id'],
+          where: 'synced = 0 AND deleted = 0',
+        ))
+          r['id'] as String,
+      };
       final batch = txn.batch();
       for (final t in txs) {
-        if (pendingDeletes.contains(t.id)) continue;
+        if (pendingDeletes.contains(t.id) || pendingEdits.contains(t.id)) {
+          continue;
+        }
         final map = t.toMap();
         map['synced'] = 1;
         map['deleted'] = 0;

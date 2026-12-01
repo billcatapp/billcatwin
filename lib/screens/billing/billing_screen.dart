@@ -5,6 +5,7 @@ import 'dart:math' show max;
 import 'dart:typed_data';
 import 'package:archive/archive.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show ScrollDirection;
 import 'package:flutter/services.dart';
@@ -220,6 +221,9 @@ class _BillingScreenState extends State<BillingScreen> {
   int _selectedTab = 1;
   String _inventorySearchQuery = '';
   String _inventoryCategoryFilter = 'All';
+  // Inventory's stock filter, set by clicking a header count: '' shows every
+  // product, 'low' the low-stock ones, 'out' the out-of-stock ones.
+  String _inventoryStockFilter = '';
   double _rightPanelWidth = 375;
 
   // Reports state
@@ -328,6 +332,11 @@ class _BillingScreenState extends State<BillingScreen> {
   // The cart's ROUND OFF box: the final amount typed to round a bill down.
   final _roundCtrl = TextEditingController();
   final _roundFocus = FocusNode();
+  // The box shows only while it's being typed in; a pencil opens it.
+  bool _roundOffOpen = false;
+  // The number the bill being rung up will get (the next in the GST series),
+  // shown beside the salesperson; refreshed with the dashboard figures.
+  String _nextInvoicePreview = '';
 
   /// Whether the cart's breakdown (subtotal, discount, tax, round off) is
   /// open. Remembered between sessions.
@@ -390,7 +399,8 @@ class _BillingScreenState extends State<BillingScreen> {
   List<TransactionRecord> _dashRecentTx = [];
 
   // Sales report period
-  String _reportSalesPeriod = 'This Week';
+  // Sales opens on Today (and goes back to it each time it's opened).
+  String _reportSalesPeriod = 'Today';
   // Custom sales period: a specific day, month or year the owner picks.
   DateTimeRange? _customSalesRange;
   List<TransactionRecord> _customTxList = [];
@@ -587,6 +597,16 @@ class _BillingScreenState extends State<BillingScreen> {
   /// 'api' sends from BillCat's number through the relay; 'link' opens a
   /// wa.me chat from the shop's own WhatsApp for the cashier to send.
   String _waSendMode = 'api';
+  // Settings → General → Saved bills, kept on this PC: whether every closed
+  // bill is saved as a PDF, and in which folder ('' is the default,
+  // Documents\<store> Receipts).
+  bool _saveBillsPdf = true;
+  String _billsFolder = '';
+  // Windows' Documents folder (it can be on OneDrive), looked up once.
+  String _docsDir = '';
+  // The account's 6-digit number (000001, …), the Profile page's Account ID;
+  // kept on this PC once fetched ([_loadAccountNo]). '' until then.
+  String _accountNo = '';
   String _editWaGroupLink = '';
 
   /// The approved Cloud API template the group invite is sent with, and its
@@ -785,6 +805,9 @@ class _BillingScreenState extends State<BillingScreen> {
       _waGroupLink = s['wa_group_link'] ?? '';
       _waGroupButtonOn = s['wa_group_button'] != '0';
       _waSendMode = s['wa_send_mode'] == 'link' ? 'link' : 'api';
+      _saveBillsPdf = s['save_bills_pdf'] != '0';
+      _billsFolder = s['bills_folder'] ?? '';
+      _accountNo = s['account_no'] ?? '';
       _summaryOpen = (s['cart_summary_open'] ?? '1') != '0';
       _waInviteTemplate = s['wa_invite_template'] ?? '';
       final lang = (s['wa_template_lang'] ?? '').trim();
@@ -1581,6 +1604,10 @@ class _BillingScreenState extends State<BillingScreen> {
   }
 
   Future<void> _loadDashboardData() async {
+    // Runs whenever the bills change, so the next number shown moves on too.
+    _refreshNextInvoice();
+    // ...and a bill being edited in the cart is kept as it is stored now.
+    _refreshEditedBill();
     final today = DateTime.now();
     final yesterday = today.subtract(const Duration(days: 1));
 
@@ -2336,6 +2363,11 @@ class _BillingScreenState extends State<BillingScreen> {
         setState(() {
           _selectedTab = 3;
           _reportView = value;
+          // Sales always opens on today's sales.
+          if (value == 'Sales') {
+            _reportSalesPeriod = 'Today';
+            _salesDayStep = false;
+          }
         });
         if (value == 'Customers') _loadReportCustomers();
         if (value == 'Inventory') _loadSoldByProduct();
@@ -3950,8 +3982,21 @@ class _BillingScreenState extends State<BillingScreen> {
                       letterSpacing: 1.5,
                     ),
                   ),
-                  const SizedBox(width: 10),
-                  _roundOffBox(cart),
+                  const SizedBox(width: 6),
+                  // A pencil; the box only while it's being typed in.
+                  if (_roundOffOpen)
+                    Focus(
+                      skipTraversal: true,
+                      canRequestFocus: false,
+                      onFocusChange: (has) {
+                        if (!has && mounted) {
+                          setState(() => _roundOffOpen = false);
+                        }
+                      },
+                      child: _roundOffBox(cart),
+                    )
+                  else
+                    _roundOffPencil(cart),
                   const Spacer(),
                   Text(
                     cart.roundOff.abs() < 0.005
@@ -4419,6 +4464,40 @@ class _BillingScreenState extends State<BillingScreen> {
     return ((normal - off) * 100).round() / 100;
   }
 
+  /// The number the next bill will get, for the bottom bar. A plain read of
+  /// the bills already saved (see [LocalDbService.nextInvoiceNumber]), so
+  /// showing it takes no number.
+  Future<void> _refreshNextInvoice() async {
+    try {
+      final n = await LocalDbService.nextInvoiceNumber();
+      if (mounted && n != _nextInvoicePreview) {
+        setState(() => _nextInvoicePreview = n);
+      }
+    } catch (_) {}
+  }
+
+  /// The ROUND OFF row's pencil: opens the box, cursor in it.
+  Widget _roundOffPencil(CartProvider cart) => Tooltip(
+    message: 'Round off',
+    child: InkWell(
+      borderRadius: BorderRadius.circular(6),
+      onTap: cart.items.isEmpty
+          ? null
+          : () {
+              // A figure the cart has since forgotten isn't shown again.
+              if (cart.roundedTo == null) _roundCtrl.clear();
+              setState(() => _roundOffOpen = true);
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (mounted) _roundFocus.requestFocus();
+              });
+            },
+      child: const Padding(
+        padding: EdgeInsets.all(4),
+        child: Icon(Icons.edit_outlined, size: 14, color: AppColors.textMuted),
+      ),
+    ),
+  );
+
   Widget _roundOffBox(CartProvider cart) {
     // The cart forgets a typed figure once items or the discount change;
     // clear the box to match, unless the cashier is typing in it right now.
@@ -4829,14 +4908,20 @@ class _BillingScreenState extends State<BillingScreen> {
             children: [
               Expanded(
                 child: OutlinedButton.icon(
-                  onPressed: cart.items.isEmpty
+                  // Also live on an empty cart while a pushed bill is being
+                  // edited, so that edit can still be cancelled.
+                  onPressed: cart.items.isEmpty && _editingBill == null
                       ? null
                       : () {
                           // The customer goes with the bill, the same as when
                           // a bill is closed — it used to stay filled in.
                           _customerNameCtrl.clear();
                           _customerPhoneCtrl.clear();
+                          // Ends a pushed bill's edit on purpose: no "no
+                          // items left" question.
+                          _endingEdit = true;
                           cart.clearCart();
+                          _endingEdit = false;
                           _pendingInvoiceNumber = null;
                           _pendingTxId = null;
 
@@ -4941,11 +5026,63 @@ class _BillingScreenState extends State<BillingScreen> {
             onPressed: () => setState(() => _selectedTab = 2),
           ),
           const SizedBox(width: 4),
-          _bottomBarBtn(Icons.receipt_outlined, 'LAST RECEIPT'),
+          // The newest bills, opening just above the button.
+          Builder(
+            builder: (btnCtx) => _bottomBarBtn(
+              Icons.receipt_outlined,
+              'LAST RECEIPT',
+              onPressed: () => _showLastInvoices(btnCtx),
+            ),
+          ),
           const Spacer(),
+          // The bill's invoice number, beside the salesperson: a saved bill
+          // pushed to the cart shows its own; otherwise the number this bill
+          // was given when printed, or the next one it will get. Follows the
+          // cart, so it changes as soon as a bill is saved or cleared.
+          ListenableBuilder(
+            listenable: context.read<CartProvider>(),
+            builder: (context, _) {
+              final number =
+                  _editingBill?.displayInvoice ??
+                  _pendingInvoiceNumber ??
+                  _nextInvoicePreview;
+              if (number.isEmpty) return const SizedBox.shrink();
+              return Padding(
+                padding: const EdgeInsets.only(right: 6),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.receipt_long_outlined,
+                      size: 13,
+                      color: AppColors.textMuted.withValues(alpha: 0.9),
+                    ),
+                    const SizedBox(width: 5),
+                    Text.rich(
+                      TextSpan(
+                        children: [
+                          const TextSpan(text: 'Invoice : '),
+                          TextSpan(
+                            text: number,
+                            style: const TextStyle(fontWeight: FontWeight.w600),
+                          ),
+                        ],
+                      ),
+                      style: GoogleFonts.inter(
+                        fontSize: 10,
+                        fontWeight: FontWeight.w400,
+                        color: AppColors.textMuted.withValues(alpha: 0.95),
+                        letterSpacing: 0.5,
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
           _salespersonPicker(),
           Text(
-            'POS T-01  •  SESSION: ${TimeOfDay.now().format(context)}  •  ${_sessionUserLabel()}',
+            'POS T-01  •  SESSION: ${TimeOfDay.now().format(context)}',
             style: GoogleFonts.inter(
               fontSize: 10,
               fontWeight: FontWeight.w300,
@@ -5041,14 +5178,85 @@ class _BillingScreenState extends State<BillingScreen> {
     );
   }
 
-  String _sessionUserLabel() {
-    final email = SupabaseService.currentUser?.email ?? '';
-    final local = email.split('@').first;
-    final parts = local.split(RegExp(r'[._\-]'));
-    if (parts.length >= 2) {
-      return '${parts[0].toUpperCase()} ${parts[1][0].toUpperCase()}.';
+  /// LAST RECEIPT on the bottom bar: the five newest bills, each with its
+  /// number, customer and amount, opening upward from the button (the bar is
+  /// at the bottom of the window). Picking one opens its details.
+  Future<void> _showLastInvoices(BuildContext anchor) async {
+    final recent = (await LocalDbService.getTransactions()).take(5).toList();
+    if (!mounted || !anchor.mounted) return;
+    if (recent.isEmpty) {
+      _showToast('No bills yet');
+      return;
     }
-    return local.toUpperCase();
+    final box = anchor.findRenderObject() as RenderBox?;
+    final overlay =
+        Overlay.of(anchor).context.findRenderObject() as RenderBox?;
+    if (box == null || overlay == null) return;
+    final topLeft = box.localToGlobal(Offset.zero, ancestor: overlay);
+    const rowHeight = 54.0;
+    // Bottom edge just above the button: the menu is placed by its top.
+    final menuHeight = recent.length * rowHeight + 16;
+    final picked = await showMenu<TransactionRecord>(
+      context: context,
+      position: RelativeRect.fromLTRB(
+        topLeft.dx,
+        topLeft.dy - menuHeight - 6,
+        overlay.size.width - topLeft.dx,
+        overlay.size.height - topLeft.dy + 6,
+      ),
+      constraints: const BoxConstraints(minWidth: 320, maxWidth: 380),
+      color: Colors.white,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+      items: [
+        for (final t in recent)
+          PopupMenuItem<TransactionRecord>(
+            value: t,
+            height: rowHeight,
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        t.displayInvoice,
+                        style: GoogleFonts.inter(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          color: AppColors.primary,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        (t.customerName?.trim().isNotEmpty ?? false)
+                            ? t.customerName!.trim()
+                            : 'WALK IN',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: GoogleFonts.inter(
+                          fontSize: 12,
+                          color: AppColors.textMuted,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Text(
+                  t.total < 0 ? '-${_fmt(t.total.abs())}' : _fmt(t.total),
+                  style: GoogleFonts.inter(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: t.total < 0 ? AppColors.error : AppColors.textDark,
+                  ),
+                ),
+              ],
+            ),
+          ),
+      ],
+    );
+    if (picked != null && mounted) _showTransactionDetail(picked);
   }
 
   // ── Top bar helper ───────────────────────────────────────────────────────────
@@ -5074,10 +5282,40 @@ class _BillingScreenState extends State<BillingScreen> {
 
   // ── Profile menu ─────────────────────────────────────────────────────────────
 
+  /// BillCat customer support, shown in the account menu.
+  static const _supportPhone = '+91 96593 94812';
+
+  /// The account menu's Customer support: a WhatsApp chat with support
+  /// (WhatsApp Desktop, or WhatsApp Web), starting with the shop's name. If
+  /// WhatsApp can't be opened, the number is copied and shown instead.
+  Future<void> _contactSupport() async {
+    final store = _storeName.trim().isEmpty ? 'BillCat' : _storeName.trim();
+    var ok = false;
+    try {
+      ok = await launchUrl(
+        Uri(
+          scheme: 'https',
+          host: 'wa.me',
+          path: '/${_supportPhone.replaceAll(RegExp(r'\D'), '')}',
+          queryParameters: {'text': 'Hi BillCat support, this is $store. '},
+        ),
+        mode: LaunchMode.externalApplication,
+      );
+    } catch (_) {
+      // Windows throws for most launch failures rather than returning false.
+    }
+    if (ok) return;
+    await Clipboard.setData(const ClipboardData(text: _supportPhone));
+    if (mounted) {
+      _showToast('Customer support: $_supportPhone (number copied)');
+    }
+  }
+
   Widget _buildProfileMenu() {
     final user = SupabaseService.currentUser;
     final email = user?.email ?? 'user@example.com';
-    final initials = email.isNotEmpty ? email[0].toUpperCase() : 'U';
+    // The store's logo and name, as Settings shows the account.
+    final storeName = _storeName.trim().isEmpty ? 'BillCat' : _storeName.trim();
 
     return PopupMenuButton<String>(
       offset: const Offset(0, 44),
@@ -5086,7 +5324,12 @@ class _BillingScreenState extends State<BillingScreen> {
       color: Colors.white,
       onSelected: (value) {
         if (value == 'logout') _confirmLogout(context);
-        if (value == 'profile') _showProfileDialog(email);
+        if (value == 'support') _contactSupport();
+        // Profile opens Settings on its Profile page.
+        if (value == 'profile') {
+          _openSettings();
+          setState(() => _settingsPage = 'Profile');
+        }
       },
       itemBuilder: (_) => [
         // Header — non-interactive user info
@@ -5097,31 +5340,15 @@ class _BillingScreenState extends State<BillingScreen> {
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
             child: Row(
               children: [
-                Container(
-                  width: 36,
-                  height: 36,
-                  decoration: BoxDecoration(
-                    color: AppColors.primary,
-                    shape: BoxShape.circle,
-                  ),
-                  child: Center(
-                    child: Text(
-                      initials,
-                      style: GoogleFonts.manrope(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w700,
-                        color: Colors.white,
-                      ),
-                    ),
-                  ),
-                ),
+                _storeAvatar(_logoPath, storeName, radius: 18, fontSize: 15),
                 const SizedBox(width: 10),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        'My Account',
+                        storeName,
+                        overflow: TextOverflow.ellipsis,
                         style: GoogleFonts.inter(
                           fontSize: 13,
                           fontWeight: FontWeight.w600,
@@ -5169,6 +5396,42 @@ class _BillingScreenState extends State<BillingScreen> {
         ),
         const PopupMenuDivider(height: 1),
         PopupMenuItem<String>(
+          value: 'support',
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+          child: Row(
+            children: [
+              const Icon(
+                Icons.support_agent_rounded,
+                size: 16,
+                color: AppColors.textMuted,
+              ),
+              const SizedBox(width: 10),
+              Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Customer support',
+                    style: GoogleFonts.inter(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w500,
+                      color: AppColors.textDark,
+                    ),
+                  ),
+                  Text(
+                    _supportPhone,
+                    style: GoogleFonts.inter(
+                      fontSize: 11,
+                      color: AppColors.textMuted,
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        const PopupMenuDivider(height: 1),
+        PopupMenuItem<String>(
           value: 'logout',
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
           child: Row(
@@ -5191,24 +5454,7 @@ class _BillingScreenState extends State<BillingScreen> {
           ),
         ),
       ],
-      child: Container(
-        width: 36,
-        height: 36,
-        decoration: BoxDecoration(
-          color: AppColors.primary,
-          shape: BoxShape.circle,
-        ),
-        child: Center(
-          child: Text(
-            initials,
-            style: GoogleFonts.manrope(
-              fontSize: 15,
-              fontWeight: FontWeight.w700,
-              color: Colors.white,
-            ),
-          ),
-        ),
-      ),
+      child: _storeAvatar(_logoPath, storeName, radius: 18, fontSize: 15),
     );
   }
 
@@ -5236,6 +5482,9 @@ class _BillingScreenState extends State<BillingScreen> {
     }
   }
 
+  // No longer opened: the top bar's Profile now goes to Settings → Profile.
+  // Kept until the owner says it can be removed.
+  // ignore: unused_element
   void _showProfileDialog(String email) {
     _editStoreName = _storeName;
     _editStoreAddress = _storeAddress;
@@ -5486,10 +5735,16 @@ class _BillingScreenState extends State<BillingScreen> {
                           // Owner-only while Staff Mode is locked: bills'
                           // pay-by-UPI QR pays this ID.
                           if (_staffLocked)
-                            _lockedUpiRow(
-                              _editStoreUpiId,
-                              label: 'UPI ID',
-                              onUnlocked: () => setDlg(() {}),
+                            // Not mid-save: Save closes this dialog by
+                            // popping the top route, which a passcode box
+                            // opened meanwhile would be.
+                            IgnorePointer(
+                              ignoring: isSaving,
+                              child: _lockedUpiRow(
+                                _editStoreUpiId,
+                                label: 'UPI ID',
+                                onUnlocked: () => setDlg(() {}),
+                              ),
                             )
                           else
                             _settingsTextField(
@@ -5773,6 +6028,37 @@ class _BillingScreenState extends State<BillingScreen> {
       _settingsPage = 'General';
       _showSettings = true;
     });
+    // Looks up Documents for General's Save location.
+    if (_docsDir.isEmpty) {
+      _billsFolderPath().then((_) {
+        if (mounted) setState(() {});
+      });
+    }
+    // The Profile page's Account ID.
+    _loadAccountNo();
+  }
+
+  /// The account's 6-digit number for the Profile page's Account ID: given
+  /// out in sign-up order by Supabase (database/add_account_numbers.sql) and
+  /// kept on this PC once fetched, so it shows offline too.
+  Future<void> _loadAccountNo() async {
+    if (_accountNo.isNotEmpty) return;
+    final uid = Supabase.instance.client.auth.currentUser?.id;
+    if (uid == null) return;
+    try {
+      final row = await Supabase.instance.client
+          .from('account_numbers')
+          .select('account_no')
+          .eq('user_id', uid)
+          .maybeSingle();
+      final n = (row?['account_no'] as num?)?.toInt();
+      if (n == null || !mounted) return;
+      final no = n.toString().padLeft(6, '0');
+      setState(() => _accountNo = no);
+      await LocalDbService.saveSettings({'account_no': no});
+    } catch (_) {
+      // Offline, or the table isn't set up yet: a dash until it can be read.
+    }
   }
 
   /// The Profile page's account details, under the metadata keys sign-up
@@ -5890,7 +6176,8 @@ class _BillingScreenState extends State<BillingScreen> {
 
   /// Words each Settings page answers to in "Find a setting", beyond its name.
   static const _settingsKeywords = {
-    'General': 'currency rupee update version app',
+    'General':
+        'currency rupee update version app save bills pdf folder location',
     'Printer':
         'print printer paper receipt thermal a4 layout logo upi qr terms footer',
     'Security': 'passcode password staff owner lock access',
@@ -7063,17 +7350,28 @@ class _BillingScreenState extends State<BillingScreen> {
               color: AppColors.textMuted.withValues(alpha: has ? 0.9 : 0.5),
             ),
             const SizedBox(width: 5),
-            Text(
-              has ? _salesperson.toUpperCase() : 'GUEST',
+            // "Sales Person : Sameer >", the name as it was saved.
+            Text.rich(
+              TextSpan(
+                children: [
+                  const TextSpan(text: 'Sales Person : '),
+                  TextSpan(
+                    text: has ? _salesperson : 'Guest',
+                    style: TextStyle(
+                      fontWeight: has ? FontWeight.w600 : FontWeight.w300,
+                    ),
+                  ),
+                ],
+              ),
               style: GoogleFonts.inter(
                 fontSize: 10,
-                fontWeight: has ? FontWeight.w600 : FontWeight.w300,
+                fontWeight: FontWeight.w400,
                 color: AppColors.textMuted.withValues(alpha: has ? 0.95 : 0.6),
                 letterSpacing: 0.5,
               ),
             ),
             Icon(
-              Icons.arrow_drop_up_rounded,
+              Icons.chevron_right_rounded,
               size: 15,
               color: AppColors.textMuted.withValues(alpha: 0.7),
             ),
@@ -7466,11 +7764,147 @@ class _BillingScreenState extends State<BillingScreen> {
           ),
         ]),
         const SizedBox(height: 24),
+        _settingsSectionHeader('SAVED BILLS'),
+        const SizedBox(height: 8),
+        _settingsCard([_saveBillsTile(), _billsFolderTile()]),
+        const SizedBox(height: 24),
         _settingsSectionHeader('APP'),
         const SizedBox(height: 8),
         _settingsCard([_settingsUpdateTile(), _settingsVersionTile()]),
       ],
     );
+  }
+
+  /// General's "Save bills in folder": every closed bill saved as a PDF
+  /// ([_autoSavePdf]). Saved at once, on this PC.
+  Widget _saveBillsTile() => Padding(
+    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+    child: Row(
+      children: [
+        const Icon(
+          Icons.picture_as_pdf_outlined,
+          size: 20,
+          color: AppColors.textMuted,
+        ),
+        const SizedBox(width: 12),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Save bills in folder',
+                style: GoogleFonts.inter(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w500,
+                  color: const Color(0xFF1D1D1F),
+                ),
+              ),
+              Text(
+                'Every closed bill is saved as a PDF',
+                style: GoogleFonts.inter(
+                  fontSize: 12,
+                  color: const Color(0xFF6E6E73),
+                ),
+              ),
+            ],
+          ),
+        ),
+        Switch(
+          value: _saveBillsPdf,
+          activeThumbColor: Colors.white,
+          activeTrackColor: AppColors.primary,
+          onChanged: (v) {
+            setState(() => _saveBillsPdf = v);
+            LocalDbService.saveSettings({'save_bills_pdf': v ? '1' : '0'});
+          },
+        ),
+      ],
+    ),
+  );
+
+  /// General's "Save location": the bills folder, with Open and Change.
+  Widget _billsFolderTile() => Padding(
+    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+    child: Row(
+      children: [
+        const Icon(
+          Icons.folder_outlined,
+          size: 20,
+          color: AppColors.textMuted,
+        ),
+        const SizedBox(width: 12),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Save location',
+                style: GoogleFonts.inter(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w500,
+                  color: const Color(0xFF1D1D1F),
+                ),
+              ),
+              Text(
+                _billsFolderShown(),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: GoogleFonts.inter(
+                  fontSize: 12,
+                  color: const Color(0xFF6E6E73),
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(width: 12),
+        TextButton(
+          onPressed: _openBillsFolder,
+          child: Text(
+            'Open',
+            style: GoogleFonts.inter(fontSize: 13, fontWeight: FontWeight.w600),
+          ),
+        ),
+        const SizedBox(width: 6),
+        OutlinedButton(
+          onPressed: _pickBillsFolder,
+          style: OutlinedButton.styleFrom(
+            foregroundColor: AppColors.textDark,
+            side: const BorderSide(color: Color(0xFFD0D0D0)),
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
+          ),
+          child: Text(
+            'Change',
+            style: GoogleFonts.inter(fontSize: 13, fontWeight: FontWeight.w600),
+          ),
+        ),
+      ],
+    ),
+  );
+
+  /// Picks the folder bills are saved in; kept on this PC.
+  Future<void> _pickBillsFolder() async {
+    final current = await _billsFolderPath();
+    final picked = await FilePicker.platform.getDirectoryPath(
+      dialogTitle: 'Choose where bills are saved',
+      initialDirectory: Directory(current).existsSync() ? current : null,
+    );
+    if (picked == null || picked.trim().isEmpty || !mounted) return;
+    setState(() => _billsFolder = picked);
+    await LocalDbService.saveSettings({'bills_folder': picked});
+  }
+
+  /// Opens the bills folder in File Explorer (made first if no bill has been
+  /// saved in it yet).
+  Future<void> _openBillsFolder() async {
+    try {
+      final path = await _billsFolderPath();
+      Directory(path).createSync(recursive: true);
+      await Process.start('explorer', [path]);
+    } catch (_) {
+      if (mounted) _showToast('Could not open the bills folder', isError: true);
+    }
   }
 
   /// General's "Update app" tile: the same check and install as the update
@@ -11327,8 +11761,22 @@ class _BillingScreenState extends State<BillingScreen> {
     String name, {
     required double radius,
     required double fontSize,
+  }) => _storeAvatar(
+    _editLogoPath,
+    name,
+    radius: radius,
+    fontSize: fontSize,
+  );
+
+  /// [logo] in a circle, or [name]'s first letter when there is none: the
+  /// edited logo in Settings ([_settingsAvatar]), the saved one on the top
+  /// bar's account button and its menu.
+  Widget _storeAvatar(
+    String logo,
+    String name, {
+    required double radius,
+    required double fontSize,
   }) {
-    final logo = _editLogoPath;
     if (logo.isNotEmpty && File(logo).existsSync()) {
       return Container(
         width: radius * 2,
@@ -11389,48 +11837,58 @@ class _BillingScreenState extends State<BillingScreen> {
     }
   }
 
-  /// The plan on the Profile page's header box. BillCat takes no payments
-  /// yet, so every shop is on the free trial; once it does, the server sets
-  /// the account's app_metadata plan to 'subscribed' (the app itself can't
-  /// change app_metadata) and this shows Subscribed.
-  Widget _planBadge(bool subscribed) {
-    final fg = subscribed ? const Color(0xFF15803D) : const Color(0xFFB45309);
-    final bg = subscribed ? const Color(0xFFE8F6EC) : const Color(0xFFFFF4E0);
+  /// The account's ID — its 6-digit number, e.g. 000001 — on the Profile
+  /// page's header box: what support needs to find the shop. A click copies
+  /// it; a dash until the number has been read.
+  Widget _accountIdBadge(String id) {
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.end,
       children: [
         Text(
-          'Plan',
+          'Account ID',
           style: GoogleFonts.inter(fontSize: 12, color: AppColors.textMuted),
         ),
         const SizedBox(height: 4),
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-          decoration: BoxDecoration(
-            color: bg,
+        Tooltip(
+          message: 'Copy',
+          child: Material(
+            color: const Color(0xFFF3F3F3),
             borderRadius: BorderRadius.circular(20),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                subscribed
-                    ? Icons.verified_rounded
-                    : Icons.hourglass_top_rounded,
-                size: 15,
-                color: fg,
-              ),
-              const SizedBox(width: 6),
-              Text(
-                subscribed ? 'Subscribed' : 'Free trial',
-                style: GoogleFonts.inter(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w600,
-                  color: fg,
+            child: InkWell(
+              borderRadius: BorderRadius.circular(20),
+              onTap: id.isEmpty
+                  ? null
+                  : () async {
+                      await Clipboard.setData(ClipboardData(text: id));
+                      if (mounted) _showToast('Account ID copied');
+                    },
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 6,
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      id.isEmpty ? '—' : id,
+                      style: GoogleFonts.inter(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: AppColors.textDark,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    const Icon(
+                      Icons.copy_rounded,
+                      size: 14,
+                      color: AppColors.textMuted,
+                    ),
+                  ],
                 ),
               ),
-            ],
+            ),
           ),
         ),
       ],
@@ -11439,7 +11897,7 @@ class _BillingScreenState extends State<BillingScreen> {
 
   /// The account's page, opened by clicking it at the top of the Settings
   /// sidebar, like Windows' "Your info": the logo (click it to change), the
-  /// plan, and the store's details, each editable in its own tile. Store
+  /// account ID, and the store's details, each editable in its own tile. Store
   /// details save with the rest of Settings on Back; owner name,
   /// nationality, city and pincode save to the BillCat account
   /// ([_saveAccountInfoIfChanged]).
@@ -11526,7 +11984,7 @@ class _BillingScreenState extends State<BillingScreen> {
                 ),
               ),
               const SizedBox(width: 16),
-              _planBadge(user?.appMetadata['plan'] == 'subscribed'),
+              _accountIdBadge(_accountNo),
             ],
           ),
         ),
@@ -13064,6 +13522,16 @@ class _BillingScreenState extends State<BillingScreen> {
   // ── Dialogs ──────────────────────────────────────────────────────────────────
 
   void _confirmLogout(BuildContext context) {
+    // A pushed bill's edit lives on this screen only: after logging back in
+    // its items would sit in the cart as if they were a new sale.
+    final editing = _editingBill;
+    if (editing != null) {
+      _showToast(
+        'Finish the edit of ${editing.displayInvoice}, or CLEAR BILL, first',
+        isError: true,
+      );
+      return;
+    }
     showDialog(
       context: context,
       builder: (_) => AlertDialog(
@@ -13143,8 +13611,8 @@ class _BillingScreenState extends State<BillingScreen> {
         hybridUpi:
             cart.paymentMethod == PaymentMethod.hybrid ? cart.hybridUpi : 0,
         // Same salesperson the saved bill will carry, so the printed preview
-        // and the stored sale agree.
-        salesperson: _salesperson,
+        // and the stored sale agree (an edited bill keeps its own).
+        salesperson: _editingBill?.salesperson ?? _salesperson,
         customerName: cart.customerName.isEmpty ? null : cart.customerName,
         customerPhone: cart.customerPhone.isEmpty ? null : cart.customerPhone,
         items: cart.items
@@ -13168,7 +13636,8 @@ class _BillingScreenState extends State<BillingScreen> {
         taxAmount: cart.taxAmount,
         total: cart.total,
         paymentMethod: cart.paymentMethod.name,
-        createdAt: DateTime.now(),
+        // An edited bill keeps the date it was first saved with.
+        createdAt: _editingBill?.createdAt ?? DateTime.now(),
       );
 
   /// Invoice number for the bill currently being rung up. Fixed the first time
@@ -13186,11 +13655,318 @@ class _BillingScreenState extends State<BillingScreen> {
   /// The cart watched by [_onCartChanged].
   CartProvider? _cartForTxId;
 
+  /// The saved bill pushed to the cart to be edited (Push to cart in a bill's
+  /// details), or null for an ordinary new sale. Close Bill saves the cart
+  /// over it instead of as a new bill.
+  TransactionRecord? _editingBill;
+
+  /// Set while CLEAR BILL, Cancel edit or a save empties the cart on purpose,
+  /// so [_onCartChanged] ends an edit then instead of asking about it.
+  bool _endingEdit = false;
+
+  /// Whether the cart had lines at its last change, so a pushed bill left
+  /// with no items is asked about once, as its last line goes.
+  bool _cartHadItems = false;
+
   /// A bill emptied any way other than CLEAR BILL (its lines removed one by
   /// one) is gone: its reserved id is dropped, so it never passes to the next
-  /// customer's bill — whose View Bill link it would otherwise share.
+  /// customer's bill — whose View Bill link it would otherwise share. A
+  /// pushed bill still being edited keeps its own.
   void _onCartChanged() {
-    if (_cartForTxId?.items.isEmpty ?? false) _pendingTxId = null;
+    final hadItems = _cartHadItems;
+    _cartHadItems = _cartForTxId?.items.isNotEmpty ?? false;
+    if (_cartForTxId?.items.isEmpty ?? false) {
+      // The round-off box goes back to its pencil for the next bill — it
+      // stayed open when a bill was closed while it was being typed in.
+      _roundOffOpen = false;
+      // A pushed bill whose last line was taken off is still being edited
+      // (swapping its only item takes that one off first): the cashier is
+      // asked whether to go on, and it keeps its number and id meanwhile.
+      final bill = _editingBill;
+      if (bill != null && !_endingEdit) {
+        if (hadItems) {
+          WidgetsBinding.instance.addPostFrameCallback(
+            (_) => _askAboutEmptyEdit(bill),
+          );
+        }
+        return;
+      }
+      _pendingTxId = null;
+      // A pushed bill cleared, cancelled or saved is no longer being edited:
+      // it and its number go too, so neither passes to the next sale, and
+      // the discount goes back to a blank % for that sale (it came back as
+      // ₹, and its figure read as % would take that much off the next one).
+      if (bill != null) {
+        _editingBill = null;
+        _pendingInvoiceNumber = null;
+        _cartForTxId!.discountValue = 0;
+        _cartForTxId!.discountType = DiscountType.percent;
+        WidgetsBinding.instance.addPostFrameCallback(
+          (_) => _discountKey.currentState?.showCartDiscount(),
+        );
+      }
+    }
+  }
+
+  /// The last line of a pushed bill was taken off: keep editing it (Close
+  /// Bill then saves the items added next over it), or cancel the edit and
+  /// leave the bill as it was saved.
+  Future<void> _askAboutEmptyEdit(TransactionRecord bill) async {
+    if (!mounted) return;
+    final cart = context.read<CartProvider>();
+    // Items added again first, or the edit already over: nothing to ask.
+    if (_editingBill?.id != bill.id || cart.items.isNotEmpty) return;
+    final cancel = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: Text(
+          '${bill.displayInvoice} has no items left',
+          style: GoogleFonts.manrope(fontWeight: FontWeight.w700),
+        ),
+        content: Text(
+          'Keep editing to add the items it should have — Close Bill then '
+          'saves them over this bill. Or cancel the edit, and the bill stays '
+          'as it was.',
+          style: GoogleFonts.inter(color: AppColors.textMuted, fontSize: 14),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(
+              'Cancel edit',
+              style: GoogleFonts.inter(color: AppColors.error),
+            ),
+          ),
+          ElevatedButton(
+            autofocus: true,
+            onPressed: () => Navigator.pop(ctx, false),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppColors.primary,
+              elevation: 0,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(10),
+              ),
+            ),
+            child: Text(
+              'Keep editing',
+              style: GoogleFonts.inter(
+                color: Colors.white,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+    if (cancel != true || !mounted) return;
+    if (_editingBill?.id != bill.id || cart.items.isNotEmpty) return;
+    // As CLEAR BILL does; the bill as saved is left untouched.
+    _customerNameCtrl.clear();
+    _customerPhoneCtrl.clear();
+    _endingEdit = true;
+    cart.clearCart();
+    _endingEdit = false;
+    _pendingInvoiceNumber = null;
+    _pendingTxId = null;
+  }
+
+  /// Keeps [_editingBill] as the bill is stored now while it sits in the
+  /// cart (runs with the dashboard figures, whenever bills change), so Close
+  /// Bill starts from what has been paid by then: a credit cleared meanwhile,
+  /// here or on another till, isn't put back.
+  Future<void> _refreshEditedBill() async {
+    final bill = _editingBill;
+    if (bill == null) return;
+    try {
+      final all = await LocalDbService.getTransactions();
+      final i = all.indexWhere((r) => r.id == bill.id);
+      if (mounted && i >= 0 && _editingBill?.id == bill.id) {
+        _editingBill = all[i];
+      }
+    } catch (_) {}
+  }
+
+  /// A pushed bill as it is stored now, read just before the edit is saved
+  /// over it. Null, with the reason shown, when it can't be any more: it was
+  /// deleted, or a return or exchange was made against it while it sat in
+  /// the cart (new lines under that return would restock its goods twice).
+  Future<TransactionRecord?> _storedEditedBill(TransactionRecord bill) async {
+    final List<TransactionRecord> all;
+    try {
+      all = await LocalDbService.getTransactions();
+    } catch (e) {
+      if (mounted) _showToast('Could not save the bill: $e', isError: true);
+      return null;
+    }
+    if (!mounted) return null;
+    final i = all.indexWhere((r) => r.id == bill.id);
+    if (i < 0) {
+      _showToast(
+        '${bill.displayInvoice} was deleted — CLEAR BILL to cancel the edit',
+        isError: true,
+      );
+      return null;
+    }
+    if (_alreadyReturned(all[i], all).isNotEmpty) {
+      _showToast(
+        "${bill.displayInvoice} has a return or exchange against it now, so "
+        "the edit can't be saved — CLEAR BILL to cancel it",
+        isError: true,
+      );
+      return null;
+    }
+    return all[i];
+  }
+
+  /// Push to cart, from a bill's details: puts a saved sale back in the cart
+  /// to be edited. Paid – Close Bill (or Alt+X) then saves it over the
+  /// original ([_editingBill]) — same id, number, date and e-bill link — with
+  /// its stock swapped in one step. Lines keep the price and tax rate the
+  /// bill charged; the discount comes back as the amount it took off.
+  Future<void> _pushBillToCart(TransactionRecord t) async {
+    final cart = context.read<CartProvider>();
+    if (cart.items.isNotEmpty) {
+      _showToast('Finish or clear the bill in the cart first', isError: true);
+      return;
+    }
+    if (t.isReturn || t.total < 0) {
+      _showToast("A return or exchange can't be edited", isError: true);
+      return;
+    }
+    // Returns against a bill are capped by its lines; changing those lines
+    // would let the same goods be returned, and restocked, again.
+    final all = await LocalDbService.getTransactions();
+    if (!mounted) return;
+    // The bill as it is stored now, not the copy its details opened with: a
+    // payment method changed there is saved at once, and pushing the older
+    // copy would save the old one back over it.
+    final idx = all.indexWhere((r) => r.id == t.id);
+    if (idx < 0) {
+      _showToast('${t.displayInvoice} was deleted', isError: true);
+      return;
+    }
+    t = all[idx];
+    if (_alreadyReturned(t, all).isNotEmpty) {
+      _showToast(
+        "${t.displayInvoice} has a return or exchange against it, so it "
+        "can't be edited",
+        isError: true,
+      );
+      return;
+    }
+    // Tax added on top of its prices (an older bill, or its tax changed in
+    // its details) leaves the total above its discounted subtotal. The cart
+    // keeps tax inside the prices, so it would save such a bill lower.
+    if (t.total > (t.subtotal - t.discountAmount).roundToDouble() + 0.005) {
+      _showToast(
+        "${t.displayInvoice} has tax added on top of its prices, so it can't "
+        "be pushed to the cart without changing its total",
+        isError: true,
+      );
+      return;
+    }
+    // A stored rate of 0 means "sold tax-free" once any line carries a rate.
+    // When none does, a bill that took no tax was sold tax-free too, and an
+    // older one with tax (from before lines kept their rate) comes back at
+    // the rate it actually charged, worked out from its stored tax — not
+    // today's store rate, which would re-tax it when it's saved.
+    final anyRated = t.items.any((i) => i.taxPercent > 0);
+    var unratedRate = -1.0;
+    if (!anyRated && t.taxAmount.abs() >= 0.005) {
+      final net = t.subtotal - t.discountAmount;
+      // Worked out on the rounded amount when it was rounded down by hand,
+      // as the cart taxes it.
+      final base = t.total - net <= -0.5 ? t.total : net;
+      final rate = base.abs() < 0.005 ? double.nan : t.taxAmount / base * 100;
+      // 0 (the store rate) only when it can't be worked out.
+      unratedRate = rate.isFinite && rate > 0 && rate <= 100
+          ? double.parse(rate.toStringAsFixed(2))
+          : 0;
+    }
+    final lines = <CartItem>[];
+    for (final i in t.items) {
+      final pIdx = _products.indexWhere((p) => p.id == i.productId);
+      final base = pIdx >= 0 ? _products[pIdx] : null;
+      // Priced and taxed as the bill charged it, not at today's figures. A
+      // product since deleted, or a custom item, is rebuilt from the line.
+      final product = Product(
+        id: i.productId,
+        name: i.productName,
+        description: i.description,
+        price: i.price,
+        buyingPrice: base?.buyingPrice ?? 0,
+        taxPercent: i.taxPercent > 0
+            ? i.taxPercent
+            : (anyRated ? -1 : unratedRate),
+        hsnCode: base?.hsnCode ?? '',
+        category: base?.category ?? '',
+        emoji: base?.emoji ?? '',
+        sku: base?.sku ?? '',
+        // This bill's own units are free again while it's being edited, so
+        // the + button and the quantity box allow them.
+        stock: (base?.stock ?? 0) + (i.variantId == null ? i.quantity : 0),
+        barcodeNo: base?.barcodeNo ?? '',
+        dealerName: base?.dealerName ?? '',
+        purchaseDate: base?.purchaseDate ?? '',
+        gstPurchase: base?.gstPurchase ?? true,
+      );
+      ProductVariant? variant;
+      final vid = i.variantId;
+      if (vid != null) {
+        final vs = _variantsByProduct[i.productId] ?? const <ProductVariant>[];
+        final vIdx = vs.indexWhere((v) => v.id == vid);
+        variant = vIdx >= 0
+            ? vs[vIdx].copyWith(
+                price: i.price,
+                stock: vs[vIdx].stock + i.quantity,
+              )
+            : ProductVariant(
+                id: vid,
+                productId: i.productId,
+                label: i.variantLabel ?? '',
+                price: i.price,
+                stock: i.quantity,
+              );
+      }
+      lines.add(
+        CartItem(product: product, variant: variant, quantity: i.quantity),
+      );
+    }
+    final method = PaymentMethod.values.firstWhere(
+      (m) => m.name == t.paymentMethod,
+      orElse: () => PaymentMethod.cash,
+    );
+    cart.loadBill(
+      lines: lines,
+      discount: t.discountAmount,
+      method: method,
+      name: t.customerName ?? '',
+      phone: t.customerPhone ?? '',
+      cash: t.hybridCash,
+      upi: t.hybridUpi,
+    );
+    // A bill rounded down by hand comes back rounded the same.
+    final normal = cart.rawTotal.roundToDouble();
+    if (t.total > 0 && t.total < normal) cart.setRoundedTotal(t.total);
+    _customerNameCtrl.text = t.customerName ?? '';
+    _customerPhoneCtrl.text = t.customerPhone ?? '';
+    if (method == PaymentMethod.hybrid) {
+      _hybridCashCtrl.text = t.hybridCash.toStringAsFixed(2);
+      _hybridUpiCtrl.text = t.hybridUpi.toStringAsFixed(2);
+    }
+    setState(() {
+      _editingBill = t;
+      // The number and id it was saved with: Print Bill and the e-bill use
+      // them, and Close Bill saves under them.
+      _pendingInvoiceNumber = t.invoiceNumber;
+      _pendingTxId = t.id;
+      _selectedTab = 1;
+    });
+    _discountKey.currentState?.showCartDiscount();
+    _showToast(
+      '${t.displayInvoice} is in the cart — edit it, then Close Bill saves it',
+    );
   }
 
   // ── Return / exchange ────────────────────────────────────────────────────
@@ -13463,8 +14239,10 @@ class _BillingScreenState extends State<BillingScreen> {
     // Fixed ids for the records COMPLETE saves, given to the preview too, so
     // the E-BILL link (built from the id) opens the bill that gets saved
     // rather than a throwaway one. An exchange's link opens its new sale.
-    final reversalId = const Uuid().v4();
-    final exchangeSaleId = const Uuid().v4();
+    // New ones on Change bill, so a link sent for one customer's bill can
+    // never open another customer's.
+    var reversalId = const Uuid().v4();
+    var exchangeSaleId = const Uuid().v4();
     // Line index -> 'return' or 'exchange'. Absent means "keeping it".
     var mode = <int, String>{};
     var cap = <int, int>{};
@@ -13809,6 +14587,10 @@ class _BillingScreenState extends State<BillingScreen> {
                                       query = '';
                                       addCtrl.clear();
                                       addQuery = '';
+                                      // An E-BILL already sent for this bill
+                                      // must not open the next one's.
+                                      reversalId = const Uuid().v4();
+                                      exchangeSaleId = const Uuid().v4();
                                     }),
                             child: Text(
                               'Change bill',
@@ -13864,8 +14646,13 @@ class _BillingScreenState extends State<BillingScreen> {
                                     .abs();
                                 final status = _txStatus(t);
                                 final neg = t.total < 0;
+                                // The bill being edited in the cart can't
+                                // take a return: saving the edit rewrites the
+                                // lines a return is counted against.
+                                final inCart = t.id == _editingBill?.id;
                                 // Only a real, positive sale can be returned.
-                                final selectable = !t.isReturn && !neg;
+                                final selectable =
+                                    !t.isReturn && !neg && !inCart;
                                 final cust =
                                     t.customerName?.isNotEmpty == true
                                     ? '  ·  ${t.customerName}'
@@ -13942,7 +14729,8 @@ class _BillingScreenState extends State<BillingScreen> {
                                                   '${t.createdAt.day.toString().padLeft(2, '0')}/'
                                                   '${t.createdAt.month.toString().padLeft(2, '0')}/'
                                                   '${t.createdAt.year}  ·  $n item'
-                                                  '${n == 1 ? '' : 's'}$cust',
+                                                  '${n == 1 ? '' : 's'}$cust'
+                                                  '${inCart ? '  ·  in the cart' : ''}',
                                                   overflow:
                                                       TextOverflow.ellipsis,
                                                   style: GoogleFonts.inter(
@@ -15043,6 +15831,24 @@ class _BillingScreenState extends State<BillingScreen> {
         // straight to the spooler instead. Only the PDF path handles A4/A5.
         final effPaper = paperSize ?? _paperSize;
         final isThermal = !['A4', 'A5'].contains(effPaper);
+        // Unplugged or switched off: Windows would still take the job and
+        // hold it, printing it (and everything after it) whenever the
+        // printer comes back. So warn and send nothing, as text or as PDF.
+        // Checked off the UI thread, as a printer can be slow to answer.
+        if (target != null) {
+          final status =
+              (await PrinterStatus.ofAll([target.name]))[target.name];
+          if (status?.state == PrinterState.offline) {
+            if (mounted) {
+              _showToast(
+                'Printer not connected (${target.name}) — connect it and '
+                'print again',
+                isError: true,
+              );
+            }
+            return;
+          }
+        }
         if (isThermal && target != null) {
           final logo = await decodeReceiptLogo(_logoPath);
           final escBytes = ThermalPrinter.buildReceipt(
@@ -15120,8 +15926,19 @@ class _BillingScreenState extends State<BillingScreen> {
     bool submitted = false;
     // On for every bill unless switched off here. Off keeps the bill out of
     // the GST page and its exports; nothing else about it changes.
-    bool gstBilled = true;
-    final paidCtrl = TextEditingController(text: cart.total.toStringAsFixed(2));
+    // A saved bill pushed to the cart: kept as GST billed or not (switching
+    // would move it into the other number series), and a credit bill starts
+    // from what was already paid, so closing it can't quietly clear the debt.
+    final editingBill = _editingBill;
+    bool gstBilled = editingBill?.gstBilled ?? true;
+    final paidDefault = editingBill != null && editingBill.isCredit
+        ? (editingBill.amountPaid < cart.total
+              ? editingBill.amountPaid
+              : cart.total)
+        : cart.total;
+    final paidCtrl = TextEditingController(
+      text: paidDefault.toStringAsFixed(2),
+    );
     final paidFocus = FocusNode();
 
     showDialog(
@@ -15150,6 +15967,23 @@ class _BillingScreenState extends State<BillingScreen> {
           Future<void> confirm() async {
             if (submitted || !canConfirm) return;
             submitted = true;
+            // A second Close Bill opened while the first one was saving:
+            // that save emptied the cart (and ended any edit), so there is
+            // nothing left to save — going on would write an empty ₹0 bill.
+            if (cart.items.isEmpty || _editingBill?.id != editingBill?.id) {
+              Navigator.pop(ctx);
+              return;
+            }
+            // A pushed bill is saved over the bill as it is stored now, and
+            // not at all if it was deleted, or returned against, meanwhile.
+            TransactionRecord? original;
+            if (editingBill != null) {
+              original = await _storedEditedBill(editingBill);
+              if (original == null) {
+                if (ctx.mounted) Navigator.pop(ctx);
+                return;
+              }
+            }
             // Reuse the number already printed on this bill, if any, so
             // the receipt and the saved sale share one invoice number —
             // but only when it belongs to the series this bill is going
@@ -15160,7 +15994,10 @@ class _BillingScreenState extends State<BillingScreen> {
             final pendingFits =
                 pending != null &&
                 LocalDbService.isNonGstInvoice(pending) == !gstBilled;
-            final invNum = pendingFits
+            // An edited bill keeps the number it was saved with.
+            final String? invNum = editingBill != null
+                ? editingBill.invoiceNumber
+                : pendingFits
                 ? pending
                 : gstBilled
                 ? await LocalDbService.nextInvoiceNumber()
@@ -15176,14 +16013,27 @@ class _BillingScreenState extends State<BillingScreen> {
             _pendingTxId = null;
             Navigator.pop(ctx);
             try {
-              await cart.checkout(
-                invoiceNumber: invNum,
-                amountPaid: paid,
-                salesperson: _salesperson,
-                gstBilled: gstBilled,
-                id: txId,
-              );
-
+              if (editingBill != null) {
+                // Pushed to the cart from a saved bill: saved over it. The
+                // save empties the cart on purpose, which ends the edit.
+                _endingEdit = true;
+                try {
+                  await cart.replaceBill(
+                    original: original!,
+                    amountPaid: paid,
+                  );
+                } finally {
+                  _endingEdit = false;
+                }
+              } else {
+                await cart.checkout(
+                  invoiceNumber: invNum,
+                  amountPaid: paid,
+                  salesperson: _salesperson,
+                  gstBilled: gstBilled,
+                  id: txId,
+                );
+              }
             } catch (e) {
               // The checkout is atomic, so nothing was saved: keep the
               // cart and the number intact for a clean retry and tell the
@@ -15207,7 +16057,11 @@ class _BillingScreenState extends State<BillingScreen> {
             _loadProducts();
             _loadDashboardData();
             if (!context.mounted) return;
-            _showToast('Payment successful!');
+            _showToast(
+              editingBill != null
+                  ? '${editingBill.displayInvoice} updated'
+                  : 'Payment successful!',
+            );
             // Closing a bill only saves it; receipts print from PRINT BILL.
             // (Auto-print on close was removed at the owner's request.)
             _autoSavePdf(snapshot, amountTendered: paid);
@@ -15309,7 +16163,10 @@ class _BillingScreenState extends State<BillingScreen> {
               ExcludeFocus(
                 child: InkWell(
                   borderRadius: BorderRadius.circular(8),
-                  onTap: () => setLocal(() => gstBilled = !gstBilled),
+                  // Locked while editing a saved bill, like its switch.
+                  onTap: editingBill != null
+                      ? null
+                      : () => setLocal(() => gstBilled = !gstBilled),
                   child: Row(
                     children: [
                       Expanded(
@@ -15342,7 +16199,10 @@ class _BillingScreenState extends State<BillingScreen> {
                         scale: 0.75,
                         child: Switch(
                           value: gstBilled,
-                          onChanged: (v) => setLocal(() => gstBilled = v),
+                          // Locked while editing a saved bill.
+                          onChanged: editingBill != null
+                              ? null
+                              : (v) => setLocal(() => gstBilled = v),
                           activeTrackColor: AppColors.primary,
                           activeThumbColor: Colors.white,
                           materialTapTargetSize:
@@ -15520,23 +16380,69 @@ class _BillingScreenState extends State<BillingScreen> {
       _closeBill(context, cart);
       return;
     }
+    // A saved bill pushed to the cart keeps its number, and a credit one
+    // what was already paid, rather than being marked fully paid. It is
+    // read as stored now: a credit cleared while it sat in the cart stays
+    // cleared, and a bill deleted or returned against meanwhile isn't saved.
+    final pushed = _editingBill;
+    final editingBill = pushed == null
+        ? null
+        : await _storedEditedBill(pushed);
+    if (!mounted) return;
+    if (pushed != null &&
+        (editingBill == null ||
+            // Alt+X pressed again while this was reading: the first press
+            // has saved the bill and emptied the cart.
+            cart.items.isEmpty ||
+            _editingBill?.id != pushed.id)) {
+      return;
+    }
+    final paid =
+        editingBill != null &&
+            editingBill.isCredit &&
+            editingBill.amountPaid < total
+        ? editingBill.amountPaid
+        : total;
+    // A credit sale must name who owes the balance: the same rule as Close
+    // Bill, whose dialog asks for one.
+    final hasCustomer =
+        cart.customerName.trim().isNotEmpty ||
+        cart.customerPhone.trim().isNotEmpty;
+    if (total - paid > 0.005 && !hasCustomer) {
+      _closeBill(context, cart);
+      return;
+    }
     // Same invoice-number reuse and failure recovery as the confirm dialog.
-    final invNum =
-        _pendingInvoiceNumber ?? await LocalDbService.nextInvoiceNumber();
+    final String? invNum = editingBill != null
+        ? editingBill.invoiceNumber
+        : _pendingInvoiceNumber ?? await LocalDbService.nextInvoiceNumber();
     _pendingInvoiceNumber = null;
-    final snapshot = _snapshotCart(cart, invoiceNumber: invNum);
+    final snapshot = _snapshotCart(
+      cart,
+      invoiceNumber: invNum,
+      balanceDue: total - paid > 0.005 ? total - paid : 0,
+    );
     // Saved under the id its printed copy / e-bill link carry.
     final txId = snapshot.id;
     _pendingTxId = null;
     final phone = cart.customerPhone;
     try {
-      await cart.checkout(
-        invoiceNumber: invNum,
-        amountPaid: total,
-        salesperson: _salesperson,
-        id: txId,
-      );
-
+      if (editingBill != null) {
+        // The save empties the cart on purpose, which ends the edit.
+        _endingEdit = true;
+        try {
+          await cart.replaceBill(original: editingBill, amountPaid: paid);
+        } finally {
+          _endingEdit = false;
+        }
+      } else {
+        await cart.checkout(
+          invoiceNumber: invNum,
+          amountPaid: total,
+          salesperson: _salesperson,
+          id: txId,
+        );
+      }
     } catch (e) {
       _pendingInvoiceNumber = invNum;
       _pendingTxId = txId;
@@ -15553,7 +16459,11 @@ class _BillingScreenState extends State<BillingScreen> {
     _loadProducts();
     _loadDashboardData();
     if (!mounted) return;
-    _showToast('Payment successful!');
+    _showToast(
+      editingBill != null
+          ? '${editingBill.displayInvoice} updated'
+          : 'Payment successful!',
+    );
     // Only what the Print Bill toggles say — printing after the save so a
     // failed checkout can never print a bill that was not recorded.
     if (_sendToPrinterPref) await _printRecord(snapshot, toPrinter: true);
@@ -15561,7 +16471,41 @@ class _BillingScreenState extends State<BillingScreen> {
     _autoSavePdf(snapshot);
   }
 
+  /// The default bills folder's name: the store's name and "Receipts",
+  /// without characters Windows won't put in a folder name.
+  String _billsDefaultName() {
+    final store = _storeName.trim().isEmpty ? 'BillCat' : _storeName.trim();
+    return '${store.replaceAll(RegExp(r'[\\/:*?"<>|]'), '-')} Receipts';
+  }
+
+  /// Where closed bills are saved: the folder chosen in Settings, else the
+  /// store's Receipts folder in Documents. (It used to be built from HOME,
+  /// which a Windows app doesn't have, so it landed in C:\Documents.)
+  Future<String> _billsFolderPath() async {
+    if (_billsFolder.isNotEmpty) return _billsFolder;
+    if (_docsDir.isEmpty) {
+      try {
+        _docsDir = (await getApplicationDocumentsDirectory()).path;
+      } catch (_) {
+        _docsDir =
+            '${Platform.environment['USERPROFILE'] ?? ''}'
+            '${Platform.pathSeparator}Documents';
+      }
+    }
+    return '$_docsDir${Platform.pathSeparator}${_billsDefaultName()}';
+  }
+
+  /// The bills folder as Settings shows it, before Documents is looked up.
+  String _billsFolderShown() {
+    if (_billsFolder.isNotEmpty) return _billsFolder;
+    final docs = _docsDir.isEmpty ? 'Documents' : _docsDir;
+    return '$docs${Platform.pathSeparator}${_billsDefaultName()}';
+  }
+
   Future<void> _autoSavePdf(TransactionRecord tx, {double? amountTendered}) async {
+    // Settings → General → Save bills in folder.
+    if (!_saveBillsPdf) return;
+    String? folderPath;
     try {
       final pdfBytes = await ReceiptPrinter.buildPdf(
         tx,
@@ -15583,16 +16527,26 @@ class _BillingScreenState extends State<BillingScreen> {
         logoPath: _logoPath,
         storeUpiId: _storeUpiId,
       );
-      // File-safe: drop the '#' from the canonical number.
-      final receiptName = 'Receipt-${tx.displayInvoice.replaceAll('#', '')}';
-      final home = Platform.environment['HOME'] ?? '';
-      final safeName = _storeName.trim().isEmpty
-          ? 'BillCat'
-          : _storeName.trim();
-      final folder = Directory('$home/Documents/$safeName Receipts');
+      // File-safe: no '#', and no '/' — INV/26-27/0031 read as folders, so
+      // the save failed — or other characters Windows rejects.
+      final receiptName =
+          'Receipt-${tx.displayInvoice.replaceAll('#', '').replaceAll(RegExp(r'[\\/:*?"<>|]'), '-')}';
+      folderPath = await _billsFolderPath();
+      final folder = Directory(folderPath);
       if (!folder.existsSync()) folder.createSync(recursive: true);
-      await File('${folder.path}/$receiptName.pdf').writeAsBytes(pdfBytes);
-    } catch (_) {}
+      await File(
+        '${folder.path}${Platform.pathSeparator}$receiptName.pdf',
+      ).writeAsBytes(pdfBytes);
+    } catch (_) {
+      // Not silent any more: a chosen folder can go away (a USB drive taken
+      // out), and the bills would quietly stop being saved.
+      if (mounted) {
+        _showToast(
+          'Could not save the bill PDF in ${folderPath ?? 'the bills folder'}',
+          isError: true,
+        );
+      }
+    }
   }
 
   Future<void> _sendInvoiceViaWhatsApp(
@@ -17364,10 +18318,15 @@ class _BillingScreenState extends State<BillingScreen> {
   // ── Inventory View ───────────────────────────────────────────────────────────
 
   Widget _buildInventoryView() {
-    final lowStock = _products.where((p) => p.stock > 0 && p.stock < 10).length;
-    final outOfStock = _products.where((p) => p.stock == 0).length;
+    // One rule each for the header counts and the filter they apply.
+    bool isLow(Product p) => p.stock > 0 && p.stock < 10;
+    bool isOut(Product p) => p.stock == 0;
+    final lowStock = _products.where(isLow).length;
+    final outOfStock = _products.where(isOut).length;
 
     final filtered = _products.where((p) {
+      if (_inventoryStockFilter == 'low' && !isLow(p)) return false;
+      if (_inventoryStockFilter == 'out' && !isOut(p)) return false;
       final matchCat =
           _inventoryCategoryFilter == 'All' ||
           p.category == _inventoryCategoryFilter;
@@ -17411,8 +18370,11 @@ class _BillingScreenState extends State<BillingScreen> {
               ),
               const Spacer(),
               // Stats + Print Barcodes row
+              // Each count is a filter: LOW STOCK / OUT OF STOCK show just
+              // those products; TOTAL (or the same one again) shows all.
               Container(
                 height: 52,
+                clipBehavior: Clip.antiAlias,
                 decoration: BoxDecoration(
                   color: Colors.white,
                   borderRadius: BorderRadius.circular(10),
@@ -17421,24 +18383,36 @@ class _BillingScreenState extends State<BillingScreen> {
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    _statCell(
-                      '${_products.length}',
-                      'TOTAL',
+                    _stockFilterCell(
+                      '',
                       AppColors.textDark,
-                      first: true,
+                      _statCell(
+                        '${_products.length}',
+                        'TOTAL',
+                        AppColors.textDark,
+                        first: true,
+                      ),
                     ),
                     _statDivider(),
-                    _statCell(
-                      '$lowStock',
-                      'LOW STOCK',
+                    _stockFilterCell(
+                      'low',
                       const Color(0xFFF59E0B),
+                      _statCell(
+                        '$lowStock',
+                        'LOW STOCK',
+                        const Color(0xFFF59E0B),
+                      ),
                     ),
                     _statDivider(),
-                    _statCell(
-                      '$outOfStock',
-                      'OUT OF STOCK',
+                    _stockFilterCell(
+                      'out',
                       AppColors.error,
-                      last: true,
+                      _statCell(
+                        '$outOfStock',
+                        'OUT OF STOCK',
+                        AppColors.error,
+                        last: true,
+                      ),
                     ),
                   ],
                 ),
@@ -17695,6 +18669,22 @@ class _BillingScreenState extends State<BillingScreen> {
 
   Widget _statDivider() =>
       Container(width: 1, height: 24, color: AppColors.border);
+
+  /// One of Inventory's header counts as a filter ([_inventoryStockFilter]):
+  /// a click shows just those products, tinted in the count's colour; a
+  /// second click, or TOTAL (filter ''), shows them all again.
+  Widget _stockFilterCell(String filter, Color color, Widget cell) {
+    final active = filter.isNotEmpty && _inventoryStockFilter == filter;
+    return Material(
+      color: active ? color.withValues(alpha: 0.10) : Colors.transparent,
+      child: InkWell(
+        onTap: () => setState(
+          () => _inventoryStockFilter = active || filter.isEmpty ? '' : filter,
+        ),
+        child: cell,
+      ),
+    );
+  }
 
   Widget _colHeader(String text) => Text(
     text,
@@ -26156,6 +27146,9 @@ class _BillingScreenState extends State<BillingScreen> {
                             onTap: () => setState(() {
                               _selectedTab = 3;
                               _reportView = 'Sales';
+                              // Today's bills, like the list it came from.
+                              _reportSalesPeriod = 'Today';
+                              _salesDayStep = false;
                             }),
                             child: Text(
                               'View all →',
@@ -30121,20 +31114,13 @@ class _BillingScreenState extends State<BillingScreen> {
                       Expanded(flex: 2, child: _dashColHeader('ITEMS')),
                       Expanded(flex: 2, child: _dashColHeader('PAYMENT')),
                       Expanded(
+                        flex: 2,
+                        child: _dashColHeader('PROFIT', right: true),
+                      ),
+                      // CGST, SGST and GST columns are on the GST page.
+                      Expanded(
                         flex: 3,
                         child: _dashColHeader('TAXABLE', right: true),
-                      ),
-                      Expanded(
-                        flex: 2,
-                        child: _dashColHeader('CGST', right: true),
-                      ),
-                      Expanded(
-                        flex: 2,
-                        child: _dashColHeader('SGST', right: true),
-                      ),
-                      Expanded(
-                        flex: 2,
-                        child: _dashColHeader(_taxLabel, right: true),
                       ),
                       Expanded(
                         flex: 2,
@@ -30145,6 +31131,11 @@ class _BillingScreenState extends State<BillingScreen> {
                 ),
                 const Divider(height: 1, color: AppColors.border),
                 ...(() {
+                  // Buying prices for each bill's PROFIT, as the Profit card
+                  // above works it out.
+                  final rowBuying = {
+                    for (final p in _products) p.id: p.buyingPrice,
+                  };
                   final filtered = txList.where((t) {
                     if (_salesSearchQuery.isEmpty) return true;
                     final q = _salesSearchQuery.toLowerCase();
@@ -30169,6 +31160,16 @@ class _BillingScreenState extends State<BillingScreen> {
                         .abs();
                     final status = _txStatus(t);
                     final isNegative = t.total < 0;
+                    // Same rule as the Profit card: the bill total less the
+                    // buying cost of its goods, GST left in. A return comes
+                    // out negative, taking its profit back.
+                    final profit =
+                        t.total -
+                        t.items.fold(
+                          0.0,
+                          (a, i) =>
+                              a + (rowBuying[i.productId] ?? 0) * i.quantity,
+                        );
                     final customer = (t.customerName?.isNotEmpty == true)
                         ? t.customerName!
                         : 'WALK IN';
@@ -30188,7 +31189,6 @@ class _BillingScreenState extends State<BillingScreen> {
                     final rowGst = _salesRowGst(t);
                     final hasGst = rowGst != null;
                     final gstTaxable = rowGst?.taxable ?? 0;
-                    final gstTax = rowGst?.tax ?? 0;
                     // Sign in front of the symbol, matching the TOTAL column.
                     String gstCell(double v) =>
                         v < 0 ? '-${_fmt(v.abs())}' : _fmt(v);
@@ -30286,6 +31286,23 @@ class _BillingScreenState extends State<BillingScreen> {
                                   ),
                                 ),
                                 Expanded(
+                                  flex: 2,
+                                  child: Text(
+                                    profit < 0
+                                        ? '-${_fmt(profit.abs())}'
+                                        : _fmt(profit),
+                                    textAlign: TextAlign.right,
+                                    style: GoogleFonts.inter(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w600,
+                                      // Green; red at a loss.
+                                      color: profit < 0
+                                          ? AppColors.error
+                                          : AppColors.accent,
+                                    ),
+                                  ),
+                                ),
+                                Expanded(
                                   flex: 3,
                                   child: Text(
                                     hasGst ? gstCell(gstTaxable) : '—',
@@ -30293,40 +31310,6 @@ class _BillingScreenState extends State<BillingScreen> {
                                     style: GoogleFonts.inter(
                                       fontSize: 12,
                                       color: AppColors.textMuted,
-                                    ),
-                                  ),
-                                ),
-                                Expanded(
-                                  flex: 2,
-                                  child: Text(
-                                    hasGst ? gstCell(gstTax / 2) : '—',
-                                    textAlign: TextAlign.right,
-                                    style: GoogleFonts.inter(
-                                      fontSize: 12,
-                                      color: AppColors.textMuted,
-                                    ),
-                                  ),
-                                ),
-                                Expanded(
-                                  flex: 2,
-                                  child: Text(
-                                    hasGst ? gstCell(gstTax / 2) : '—',
-                                    textAlign: TextAlign.right,
-                                    style: GoogleFonts.inter(
-                                      fontSize: 12,
-                                      color: AppColors.textMuted,
-                                    ),
-                                  ),
-                                ),
-                                Expanded(
-                                  flex: 2,
-                                  child: Text(
-                                    hasGst ? gstCell(gstTax) : '—',
-                                    textAlign: TextAlign.right,
-                                    style: GoogleFonts.inter(
-                                      fontSize: 12.5,
-                                      fontWeight: FontWeight.w600,
-                                      color: AppColors.accent,
                                     ),
                                   ),
                                 ),
@@ -31092,6 +32075,38 @@ class _BillingScreenState extends State<BillingScreen> {
                       ),
                     ),
                     const SizedBox(width: 12),
+                    // Loads this bill into the cart to be edited; Close Bill
+                    // then saves over it. Not offered on a return/exchange.
+                    if (!t.isReturn) ...[
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: () {
+                            Navigator.pop(ctx);
+                            _pushBillToCart(t);
+                          },
+                          icon: const Icon(
+                            Icons.shopping_cart_checkout_rounded,
+                            size: 15,
+                          ),
+                          label: Text(
+                            'Push to cart',
+                            style: GoogleFonts.inter(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: AppColors.primary,
+                            padding: const EdgeInsets.symmetric(vertical: 13),
+                            side: const BorderSide(color: AppColors.primary),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                    ],
                     Expanded(
                       child: ElevatedButton.icon(
                         onPressed: () {
@@ -34239,6 +35254,9 @@ class _CollapsingHeaderColumn extends StatefulWidget {
 class _CollapsingHeaderColumnState extends State<_CollapsingHeaderColumn> {
   final _headerKey = GlobalKey();
   bool _hidden = false;
+  // A drag on the scrollbar's thumb: the header holds still until it ends,
+  // or the grid growing and shrinking under the thumb would make it jump.
+  bool _thumbDrag = false;
 
   @override
   void didUpdateWidget(covariant _CollapsingHeaderColumn old) {
@@ -34258,8 +35276,16 @@ class _CollapsingHeaderColumnState extends State<_CollapsingHeaderColumn> {
 
   bool _onScroll(ScrollNotification n) {
     if (!_isGrid(n.metrics, n.depth)) return false;
-    if (n is UserScrollNotification) {
-      if (n.direction == ScrollDirection.reverse && !_hidden) {
+    if (n is ScrollStartNotification) {
+      // The scrollbar starts its thumb drags with no pointer kind; the
+      // grid's own touch and trackpad drags carry one.
+      _thumbDrag = n.dragDetails != null && n.dragDetails!.kind == null;
+    } else if (n is UserScrollNotification && !_thumbDrag) {
+      // Not while the header is held in view (typing, chips cursor): a
+      // scroll then would be remembered and hide it the moment that ends.
+      if (n.direction == ScrollDirection.reverse &&
+          !_hidden &&
+          !widget.forceShow) {
         // Only when the grid still scrolls with the header gone; otherwise
         // the taller grid would snap back to the top and bring it back.
         final header = _headerKey.currentContext?.size?.height ?? 0;
@@ -34269,9 +35295,9 @@ class _CollapsingHeaderColumnState extends State<_CollapsingHeaderColumn> {
       } else if (n.direction == ScrollDirection.forward) {
         _show();
       }
-    } else if (n is ScrollEndNotification &&
-        n.metrics.pixels <= n.metrics.minScrollExtent) {
-      _show();
+    } else if (n is ScrollEndNotification) {
+      _thumbDrag = false;
+      if (n.metrics.pixels <= n.metrics.minScrollExtent) _show();
     }
     return false;
   }
@@ -34297,18 +35323,27 @@ class _CollapsingHeaderColumnState extends State<_CollapsingHeaderColumn> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            ClipRect(
-              child: AnimatedAlign(
-                // Bottom-anchored, so the header slides up under the edge.
-                alignment: Alignment.bottomLeft,
-                heightFactor: hidden ? 0 : 1,
-                duration: const Duration(milliseconds: 220),
-                curve: Curves.easeOutCubic,
-                child: Column(
-                  key: _headerKey,
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: widget.children.sublist(0, widget.headerCount),
+            TweenAnimationBuilder<double>(
+              tween: Tween<double>(end: hidden ? 0 : 1),
+              duration: const Duration(milliseconds: 220),
+              curve: Curves.easeOutCubic,
+              child: Column(
+                key: _headerKey,
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: widget.children.sublist(0, widget.headerCount),
+              ),
+              // Clipped only while sliding or hidden: fully shown, the search
+              // bar's shadow and hover glow spill past the header's edges.
+              // The ClipRect always stays, so the header (and the focused
+              // search box) is never moved to a new parent.
+              builder: (context, t, header) => ClipRect(
+                clipBehavior: t >= 1 ? Clip.none : Clip.hardEdge,
+                child: Align(
+                  // Bottom-anchored, so the header slides up under the edge.
+                  alignment: Alignment.bottomLeft,
+                  heightFactor: t,
+                  child: header,
                 ),
               ),
             ),
@@ -36129,6 +37164,35 @@ class _DiscountToggleState extends State<_DiscountToggle> {
   final _focus = FocusNode();
   DiscountType _type = DiscountType.percent;
   bool _showInput = false;
+
+  @override
+  void initState() {
+    super.initState();
+    // Starts on the cart's own kind of discount, so a saved bill pushed to
+    // the cart (its discount back as ₹) isn't shown, or re-applied, as %.
+    _type = widget.cart.discountType;
+    // And on its figure: a box built again (the summary folded and opened,
+    // or Settings closed) opened empty, and applying it wiped the discount.
+    _ctrl.text = _figure(widget.cart.discountValue);
+  }
+
+  /// A discount figure as the box shows it: blank for none, no decimals for
+  /// a whole number.
+  static String _figure(double v) => v <= 0
+      ? ''
+      : v == v.roundToDouble()
+      ? v.toStringAsFixed(0)
+      : v.toStringAsFixed(2);
+
+  /// Shows the cart's discount — its % / ₹ and its figure — after a saved
+  /// bill is pushed to the cart, or after that edit ends.
+  void showCartDiscount() {
+    final v = widget.cart.discountValue;
+    setState(() {
+      _type = widget.cart.discountType;
+      _ctrl.text = _figure(v);
+    });
+  }
 
   @override
   void dispose() {

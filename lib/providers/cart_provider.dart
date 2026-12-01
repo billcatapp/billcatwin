@@ -294,6 +294,82 @@ class CartProvider extends ChangeNotifier {
     }
   }
 
+  /// Puts a saved bill back in the cart to be edited (Push to cart). [lines]
+  /// carry products priced and taxed as the bill charged them; the discount
+  /// comes back as the amount it took off.
+  void loadBill({
+    required List<CartItem> lines,
+    required double discount,
+    required PaymentMethod method,
+    required String name,
+    required String phone,
+    double cash = 0,
+    double upi = 0,
+  }) {
+    _items
+      ..clear()
+      ..addAll(lines);
+    customerName = name;
+    customerPhone = phone;
+    discountValue = discount;
+    discountType = DiscountType.fixed;
+    paymentMethod = method;
+    hybridCash = method == PaymentMethod.hybrid ? cash : 0;
+    hybridUpi = method == PaymentMethod.hybrid ? upi : 0;
+    _roundedTo = null;
+    notifyListeners();
+  }
+
+  /// Saves the cart over [original] (Push to cart): its id, invoice number,
+  /// date, GST choice and salesperson kept; the lines, discount, payment and
+  /// customer as edited. Built the way [checkout] builds a bill, then saved
+  /// by [LocalDbService.replaceTransaction], which swaps the stock and
+  /// rewrites the row in one transaction. Throws, with the cart left as it
+  /// was, if the save fails.
+  Future<void> replaceBill({
+    required TransactionRecord original,
+    double? amountPaid,
+  }) async {
+    final paid = amountPaid ?? total;
+    final balanceDue = (total - paid) > 0.005 ? total - paid : 0.0;
+    final isHybrid = paymentMethod == PaymentMethod.hybrid;
+    final record = TransactionRecord(
+      id: original.id,
+      invoiceNumber: original.invoiceNumber,
+      balanceDue: balanceDue,
+      hybridCash: isHybrid ? hybridCash : 0,
+      hybridUpi: isHybrid ? hybridUpi : 0,
+      salesperson: original.salesperson,
+      gstBilled: original.gstBilled,
+      customerName: customerName.isEmpty ? null : customerName,
+      customerPhone: customerPhone.isEmpty ? null : customerPhone,
+      items: _items.map((i) => TransactionItem(
+        productId: i.product.id,
+        productName: i.product.name,
+        description: i.product.description,
+        price: i.unitPrice,
+        quantity: i.quantity,
+        variantId: i.variant?.id,
+        variantLabel: i.variant?.label,
+        taxPercent: i.product.rateWith(taxRate),
+      )).toList(),
+      subtotal: subtotal,
+      discountAmount: discountAmount,
+      taxAmount: taxAmount,
+      total: total,
+      paymentMethod: paymentMethod.name,
+      // Kept, so the bill keeps its number and its day in every report.
+      createdAt: original.createdAt,
+      synced: false,
+    );
+    await LocalDbService.replaceTransaction(record);
+    await ConnectivityService.instance.refreshUnsyncedCount();
+    clearCart();
+    if (ConnectivityService.instance.isOnline) {
+      ConnectivityService.instance.syncNow();
+    }
+  }
+
   void clearCart() {
     _items.clear();
     customerName = '';
