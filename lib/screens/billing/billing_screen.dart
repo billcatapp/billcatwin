@@ -13716,51 +13716,82 @@ class _BillingScreenState extends State<BillingScreen> {
     final cart = context.read<CartProvider>();
     // Items added again first, or the edit already over: nothing to ask.
     if (_editingBill?.id != bill.id || cart.items.isNotEmpty) return;
+    // Another dialog is on top (Print Bill or Confirm Payment, opened by the
+    // shortcut that also committed an emptied quantity box): ask once it has
+    // closed, so an Enter meant for one can't answer the other.
+    if (ModalRoute.of(context)?.isCurrent != true) {
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _askAboutEmptyEdit(bill),
+      );
+      return;
+    }
+    var answered = false;
+    VoidCallback? keepEditing;
     final cancel = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: Text(
-          '${bill.displayInvoice} has no items left',
-          style: GoogleFonts.manrope(fontWeight: FontWeight.w700),
-        ),
-        content: Text(
-          'Keep editing to add the items it should have — Close Bill then '
-          'saves them over this bill. Or cancel the edit, and the bill stays '
-          'as it was.',
-          style: GoogleFonts.inter(color: AppColors.textMuted, fontSize: 14),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: Text(
-              'Cancel edit',
-              style: GoogleFonts.inter(color: AppColors.error),
-            ),
+      builder: (ctx) {
+        void answer(bool cancelEdit) {
+          if (answered) return;
+          answered = true;
+          Navigator.pop(ctx, cancelEdit);
+        }
+
+        // The search box keeps the keyboard behind the dialog, so Enter
+        // reaches the global handler rather than these buttons: it keeps
+        // editing, the default.
+        keepEditing = () => answer(false);
+        _dialogEnterAction = keepEditing;
+        return AlertDialog(
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
           ),
-          ElevatedButton(
-            autofocus: true,
-            onPressed: () => Navigator.pop(ctx, false),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: AppColors.primary,
-              elevation: 0,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(10),
+          title: Text(
+            '${bill.displayInvoice} has no items left',
+            style: GoogleFonts.manrope(fontWeight: FontWeight.w700),
+          ),
+          content: Text(
+            'Keep editing to add the items it should have — Close Bill then '
+            'saves them over this bill. Or cancel the edit, and the bill stays '
+            'as it was.',
+            style: GoogleFonts.inter(color: AppColors.textMuted, fontSize: 14),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => answer(true),
+              child: Text(
+                'Cancel edit',
+                style: GoogleFonts.inter(color: AppColors.error),
               ),
             ),
-            child: Text(
-              'Keep editing',
-              style: GoogleFonts.inter(
-                color: Colors.white,
-                fontWeight: FontWeight.w600,
+            ElevatedButton(
+              autofocus: true,
+              onPressed: () => answer(false),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: AppColors.primary,
+                elevation: 0,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(10),
+                ),
+              ),
+              child: Text(
+                'Keep editing',
+                style: GoogleFonts.inter(
+                  color: Colors.white,
+                  fontWeight: FontWeight.w600,
+                ),
               ),
             ),
-          ),
-        ],
-      ),
+          ],
+        );
+      },
     );
+    if (identical(_dialogEnterAction, keepEditing)) _dialogEnterAction = null;
     if (cancel != true || !mounted) return;
-    if (_editingBill?.id != bill.id || cart.items.isNotEmpty) return;
+    // The edit already over: nothing to cancel. Anything that reached the
+    // cart behind the question (a scan into the search box) goes with the
+    // edit, as on CLEAR BILL — the cashier asked for the bill to stay as it
+    // was.
+    if (_editingBill?.id != bill.id) return;
     // As CLEAR BILL does; the bill as saved is left untouched.
     _customerNameCtrl.clear();
     _customerPhoneCtrl.clear();
@@ -13855,13 +13886,19 @@ class _BillingScreenState extends State<BillingScreen> {
       );
       return;
     }
-    // Tax added on top of its prices (an older bill, or its tax changed in
-    // its details) leaves the total above its discounted subtotal. The cart
-    // keeps tax inside the prices, so it would save such a bill lower.
+    // A total the cart can't hold: above its discounted subtotal rounded to
+    // the rupee. Tax added on top of the prices (an older bill, or its tax
+    // changed in its details) does that, and so do paise under 50 left on a
+    // tax-inclusive total (an exchange's new sale is saved unrounded). The
+    // cart would save either one lower.
     if (t.total > (t.subtotal - t.discountAmount).roundToDouble() + 0.005) {
       _showToast(
-        "${t.displayInvoice} has tax added on top of its prices, so it can't "
-        "be pushed to the cart without changing its total",
+        t.priceIncludesTax
+            ? "${t.displayInvoice}'s total of ${_fmt(t.total)} has paise the "
+                  "cart rounds off, so it can't be pushed to the cart without "
+                  "changing its total"
+            : "${t.displayInvoice} has tax added on top of its prices, so it "
+                  "can't be pushed to the cart without changing its total",
         isError: true,
       );
       return;
@@ -13932,6 +13969,33 @@ class _BillingScreenState extends State<BillingScreen> {
       lines.add(
         CartItem(product: product, variant: variant, quantity: i.quantity),
       );
+    }
+    // An unchanged edit must save back the tax the bill was saved with. The
+    // cart works tax out from these lines' rates, so see what it would charge
+    // first, in a cart of its own: a bill whose tax was changed in its
+    // details, or worked out under an older rule, would otherwise come back
+    // with a different tax once Close Bill saves it.
+    final probe = CartProvider()..taxRate = cart.taxRate;
+    probe.loadBill(
+      lines: lines,
+      discount: t.discountAmount,
+      method: PaymentMethod.cash,
+      name: '',
+      phone: '',
+    );
+    if (t.total > 0 && t.total < probe.rawTotal.roundToDouble()) {
+      probe.setRoundedTotal(t.total);
+    }
+    final cartTax = probe.taxAmount;
+    probe.dispose();
+    if ((cartTax - t.taxAmount).abs() > 0.01) {
+      _showToast(
+        "${t.displayInvoice} can't be pushed to the cart: the cart would work "
+        "its tax out as ${_fmt(cartTax)}, not the ${_fmt(t.taxAmount)} it was "
+        "saved with",
+        isError: true,
+      );
+      return;
     }
     final method = PaymentMethod.values.firstWhere(
       (m) => m.name == t.paymentMethod,
@@ -15398,6 +15462,14 @@ class _BillingScreenState extends State<BillingScreen> {
     void confirm(BuildContext ctx) async {
       if (submitted) return;
       submitted = true;
+      // A pushed bill whose last item went after this opened (an emptied
+      // quantity box commits as the dialog takes the keyboard): nothing to
+      // print, and a copy would carry that bill's own number.
+      if (cart.items.isEmpty && _editingBill != null) {
+        if (ctx.mounted) Navigator.pop(ctx);
+        _showToast('The bill has no items to print', isError: true);
+        return;
+      }
       // The same invoice number the printed copy reserves (and the bill is
       // saved under at Confirm Payment), so the WhatsApp copy shows
       // INV/26-27/00xx instead of the internal record id it used to fall
@@ -15967,6 +16039,10 @@ class _BillingScreenState extends State<BillingScreen> {
           Future<void> confirm() async {
             if (submitted || !canConfirm) return;
             submitted = true;
+            // This dialog's route, read before any wait below: closed
+            // meanwhile (Cancel, Esc, a click outside), popping ctx would
+            // close the billing screen under it instead.
+            final route = ModalRoute.of(ctx);
             // A second Close Bill opened while the first one was saving:
             // that save emptied the cart (and ended any edit), so there is
             // nothing left to save — going on would write an empty ₹0 bill.
@@ -15979,8 +16055,15 @@ class _BillingScreenState extends State<BillingScreen> {
             TransactionRecord? original;
             if (editingBill != null) {
               original = await _storedEditedBill(editingBill);
+              // Closed while the bill was read: nothing is saved, and the
+              // edit keeps its number and id.
+              if (!ctx.mounted) return;
+              if (route?.isCurrent != true) {
+                submitted = false;
+                return;
+              }
               if (original == null) {
-                if (ctx.mounted) Navigator.pop(ctx);
+                Navigator.pop(ctx);
                 return;
               }
             }
@@ -16002,6 +16085,15 @@ class _BillingScreenState extends State<BillingScreen> {
                 : gstBilled
                 ? await LocalDbService.nextInvoiceNumber()
                 : await LocalDbService.nextNonGstInvoiceNumber();
+            // Checked again after the reads above: another Close Bill or
+            // Alt+X may have saved this cart meanwhile (emptying it, and
+            // ending any edit), or still be saving this edit.
+            if (cart.items.isEmpty ||
+                _editingBill?.id != editingBill?.id ||
+                (editingBill != null && _endingEdit)) {
+              if (ctx.mounted && route?.isCurrent == true) Navigator.pop(ctx);
+              return;
+            }
             _pendingInvoiceNumber = null;
             final snapshot = _snapshotCart(
               cart,
@@ -16385,16 +16477,39 @@ class _BillingScreenState extends State<BillingScreen> {
     // read as stored now: a credit cleared while it sat in the cart stays
     // cleared, and a bill deleted or returned against meanwhile isn't saved.
     final pushed = _editingBill;
-    final editingBill = pushed == null
-        ? null
-        : await _storedEditedBill(pushed);
+    // No dialog covers the cart while a pushed bill is read: a scan, a click
+    // or Ctrl+P meanwhile would be saved against the total and split checked
+    // above, so the save stops instead (below).
+    var changedWhileReading = false;
+    void markChanged() => changedWhileReading = true;
+    final TransactionRecord? editingBill;
+    if (pushed == null) {
+      editingBill = null;
+    } else {
+      cart.addListener(markChanged);
+      try {
+        editingBill = await _storedEditedBill(pushed);
+      } finally {
+        cart.removeListener(markChanged);
+      }
+    }
     if (!mounted) return;
     if (pushed != null &&
         (editingBill == null ||
             // Alt+X pressed again while this was reading: the first press
-            // has saved the bill and emptied the cart.
+            // is saving the bill (its read ran first), or has saved it and
+            // emptied the cart.
+            _endingEdit ||
             cart.items.isEmpty ||
             _editingBill?.id != pushed.id)) {
+      return;
+    }
+    if (changedWhileReading) {
+      _showToast(
+        'The bill changed while it was being saved — check it and press '
+        'Alt+X again',
+        isError: true,
+      );
       return;
     }
     final paid =

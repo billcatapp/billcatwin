@@ -18,12 +18,26 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          # The version every local build is made and tested with, so the
+          # update shops get is built the same way. Change it together with
+          # the PC's Flutter.
+          flutter-version: 3.47.5
 
       - name: Install dependencies
         run: flutter pub get
 
       - name: Build Windows release
-        run: flutter build windows --release
+        # A failed build's error lines are also posted as annotations, which
+        # can be read without signing in to GitHub (the full log can't).
+        run: |
+          flutter build windows --release 2>&1 | Tee-Object -FilePath build-log.txt
+          if ($LASTEXITCODE -ne 0) {
+            Get-Content build-log.txt |
+              Select-String -Pattern 'error' |
+              Select-Object -First 10 |
+              ForEach-Object { Write-Output "::error::$($_.Line)" }
+            exit 1
+          }
 
       - name: Zip release folder
         run: Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath "billcat-windows.zip"
