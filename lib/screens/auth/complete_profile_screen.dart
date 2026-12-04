@@ -6,6 +6,7 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../services/connectivity_service.dart';
 import '../../services/local_db_service.dart';
+import '../../widgets/auth_ui.dart';
 import '../billing/billing_screen.dart';
 
 class CompleteProfileScreen extends StatefulWidget {
@@ -18,28 +19,20 @@ class _CompleteProfileScreenState extends State<CompleteProfileScreen> {
   final _formKey    = GlobalKey<FormState>();
   final _bizCtrl    = TextEditingController();
   final _ownerCtrl  = TextEditingController();
-  final _emailCtrl  = TextEditingController();
   final _phoneCtrl  = TextEditingController();
   final _addrCtrl   = TextEditingController();
-  final _cityCtrl   = TextEditingController();
   final _postalCtrl = TextEditingController();
+  final _gstinCtrl  = TextEditingController();
+  final _referralCtrl = TextEditingController();
 
   String  _country     = 'India';
   String  _countryCode = '+91';
   String  _countryFlag = '🇮🇳';
   String  _currency    = 'INR';
+  String  _category    = 'Retail & General Store';
+  String? _state;
   String? _logoPath;
   bool    _isLoading   = false;
-
-  static const _navy  = Color(0xFF1B2B4B);
-  static const _navyD = Color(0xFF0F1E35);
-  static const _blue  = Color(0xFF3B82F6);
-  static const _bdr   = Color(0xFFE2E8F0);
-  static const _hint  = Color(0xFFCBD5E1);
-  static const _muted = Color(0xFF94A3B8);
-  static const _dark  = Color(0xFF0F172A);
-  static const _sub   = Color(0xFF64748B);
-  static const _bg    = Color(0xFFF8FAFC);
 
   static const _codes = [
     (flag:'🇮🇳', code:'+91',  name:'India'),
@@ -78,9 +71,54 @@ class _CompleteProfileScreenState extends State<CompleteProfileScreen> {
     (sym:'R\$', code:'BRL', name:'Brazilian Real'),
   ];
 
+  static const _businessCategories = [
+    'Retail & General Store', 'Grocery & Kirana', 'Supermarket',
+    'Pharmacy & Medical', 'Electronics & Mobile', 'Clothing & Textile',
+    'Footwear', 'Hardware & Electrical', 'Restaurant & Café',
+    'Bakery & Sweets', 'Jewellery', 'Stationery & Books',
+    'Cosmetics & Beauty', 'Furniture & Home', 'Wholesale & Distribution',
+    'Other',
+  ];
+
+  /// Indian states and union territories, A to Z, with their 2-digit GST
+  /// state code: named exactly as the Settings profile saves them, and
+  /// shown as Settings shows them, e.g. 'Maharashtra (27)'.
+  static const _stateCodes = {
+    'Andaman and Nicobar Islands': '35', 'Andhra Pradesh': '37',
+    'Arunachal Pradesh': '12', 'Assam': '18', 'Bihar': '10',
+    'Chandigarh': '04', 'Chhattisgarh': '22',
+    'Dadra and Nagar Haveli and Daman and Diu': '26', 'Delhi': '07',
+    'Goa': '30', 'Gujarat': '24', 'Haryana': '06', 'Himachal Pradesh': '02',
+    'Jammu and Kashmir': '01', 'Jharkhand': '20', 'Karnataka': '29',
+    'Kerala': '32', 'Ladakh': '38', 'Lakshadweep': '31',
+    'Madhya Pradesh': '23', 'Maharashtra': '27', 'Manipur': '14',
+    'Meghalaya': '17', 'Mizoram': '15', 'Nagaland': '13', 'Odisha': '21',
+    'Puducherry': '34', 'Punjab': '03', 'Rajasthan': '08', 'Sikkim': '11',
+    'Tamil Nadu': '33', 'Telangana': '36', 'Tripura': '16',
+    'Uttar Pradesh': '09', 'Uttarakhand': '05', 'West Bengal': '19',
+  };
+
+  @override
+  void initState() {
+    super.initState();
+    _markSetupPending();
+  }
+
+  /// Until Next goes through, this account's Setup counts as unfinished,
+  /// and main.dart opens Setup again on the next start instead of Billing:
+  /// closing BillCat part-way through must not leave the profile empty.
+  Future<void> _markSetupPending() async {
+    final userId = Supabase.instance.client.auth.currentUser?.id;
+    if (userId == null) return;
+    try {
+      await LocalDbService.initForUser(userId);
+      await LocalDbService.saveSettings({'setup_pending': '1'});
+    } catch (_) {}
+  }
+
   @override
   void dispose() {
-    for (final c in [_bizCtrl,_ownerCtrl,_emailCtrl,_phoneCtrl,_addrCtrl,_cityCtrl,_postalCtrl]) {
+    for (final c in [_bizCtrl,_ownerCtrl,_phoneCtrl,_addrCtrl,_postalCtrl,_gstinCtrl,_referralCtrl]) {
       c.dispose();
     }
     super.dispose();
@@ -94,65 +132,116 @@ class _CompleteProfileScreenState extends State<CompleteProfileScreen> {
   }
 
   void _next() async {
-    if (!_formKey.currentState!.validate()) return;
+    final invalid = _formKey.currentState!.validateGranularly();
+    if (invalid.isNotEmpty) {
+      // Next sits at the foot of a long page: bring the first problem — the
+      // 'Required' under Business name, or what's wrong with the GSTIN —
+      // into view.
+      Scrollable.ensureVisible(
+        invalid.first.context,
+        alignment: 0.5,
+        duration: const Duration(milliseconds: 250),
+        curve: Curves.easeOut,
+      );
+      return;
+    }
     setState(() => _isLoading = true);
-    try {
-      final client = Supabase.instance.client;
-      final userId = client.auth.currentUser?.id;
+    final client = Supabase.instance.client;
+    final user = client.auth.currentUser;
+    final userId = user?.id;
 
-      String? logoUrl;
-      if (_logoPath != null && userId != null) {
-        try {
-          final bytes = await File(_logoPath!).readAsBytes();
-          final ext   = _logoPath!.split('.').last.toLowerCase();
-          await client.storage.from('logos').uploadBinary(
-            '$userId.$ext', bytes,
-            fileOptions: const FileOptions(upsert: true),
-          );
-          logoUrl = client.storage.from('logos').getPublicUrl('$userId.$ext');
-        } catch (_) {}
-      }
-
-      await client.auth.updateUser(UserAttributes(data: {
-        'business_name': _bizCtrl.text.trim(),
-        'owner_name':    _ownerCtrl.text.trim(),
-        'work_email':    _emailCtrl.text.trim(),
-        'phone':         '$_countryCode ${_phoneCtrl.text.trim()}',
-        'address':       _addrCtrl.text.trim(),
-        'city':          _cityCtrl.text.trim(),
-        'country':       _country,
-        'postal_code':   _postalCtrl.text.trim(),
-        'currency':      _currency,
-        if (logoUrl != null) 'logo_url': logoUrl,
-      }));
-
-      // Also persist as store settings so the account page, receipts and
-      // invoices show these details immediately (and sync to the cloud).
-      if (userId != null) {
+    // 1. This PC first, so whatever happens online the shop opens with its
+    //    own name, address, phone, State, GSTIN and currency — and Settings
+    //    → Profile shows them (they sync to the cloud from here).
+    if (userId != null) {
+      try {
         await LocalDbService.initForUser(userId);
+        final current = await LocalDbService.getSettings();
         final curr = _currencies.firstWhere((c) => c.code == _currency);
         final addressParts = [
           _addrCtrl.text.trim(),
-          _cityCtrl.text.trim(),
         ].where((s) => s.isNotEmpty).join(', ');
         final postal = _postalCtrl.text.trim();
         final fullAddress =
             postal.isEmpty ? addressParts : '$addressParts - $postal';
+        final signInEmail = (user?.email ?? '').trim();
         await LocalDbService.saveSettings({
           if (_bizCtrl.text.trim().isNotEmpty)
             'store_name': _bizCtrl.text.trim(),
           if (fullAddress.isNotEmpty) 'store_address': fullAddress,
           if (_phoneCtrl.text.trim().isNotEmpty)
             'store_phone': '$_countryCode ${_phoneCtrl.text.trim()}',
-          if (_emailCtrl.text.trim().isNotEmpty)
-            'store_email': _emailCtrl.text.trim(),
+          if (_state != null && _state!.isNotEmpty)
+            'store_state': _state!,
+          if (_gstinCtrl.text.trim().isNotEmpty)
+            'store_gstin': _gstinCtrl.text.trim().toUpperCase(),
+          // The business email starts as the sign-in email (Setup has no
+          // email field); Settings → Profile can change it.
+          if (signInEmail.isNotEmpty &&
+              (current['store_email'] ?? '').trim().isEmpty)
+            'store_email': signInEmail,
           'currency_code': curr.code,
           'currency_symbol': curr.sym,
-          if (logoUrl != null) 'logo_url': logoUrl,
         });
-        ConnectivityService.instance.syncNow();
+      } catch (_) {}
+    }
+
+    // 2. The logo. A failed upload just leaves it out, as before.
+    String? logoUrl;
+    if (_logoPath != null && userId != null) {
+      try {
+        final bytes = await File(_logoPath!).readAsBytes();
+        final ext   = _logoPath!.split('.').last.toLowerCase();
+        await client.storage.from('logos').uploadBinary(
+          '$userId.$ext', bytes,
+          fileOptions: const FileOptions(upsert: true),
+        );
+        logoUrl = client.storage.from('logos').getPublicUrl('$userId.$ext');
+        await LocalDbService.saveSettings({'logo_url': logoUrl});
+      } catch (_) {}
+    }
+
+    // 3. The account's own details (owner name, nationality, pincode, …),
+    //    which Settings → Profile reads from the account.
+    try {
+      await client.auth.updateUser(UserAttributes(data: {
+        'business_name': _bizCtrl.text.trim(),
+        'owner_name':    _ownerCtrl.text.trim(),
+        'phone':         '$_countryCode ${_phoneCtrl.text.trim()}',
+        'address':       _addrCtrl.text.trim(),
+        'country':       _country,
+        'postal_code':   _postalCtrl.text.trim(),
+        'currency':      _currency,
+        'business_category': _category,
+        'state':         _state ?? '',
+        'gstin':         _gstinCtrl.text.trim().toUpperCase(),
+        'referral_code': _referralCtrl.text.trim().toUpperCase(),
+        if (logoUrl != null) 'logo_url': logoUrl,
+      }));
+    } catch (e) {
+      final reason = e is AuthException ? e.message : '$e';
+      // Offline: stay, so Next can try again once the internet is back —
+      // moving on would lose these details. Anything else carries on as
+      // before; this PC already has the shop's details.
+      if (authErrorText(reason) != reason) {
+        if (!mounted) return;
+        setState(() => _isLoading = false);
+        showAuthBanner(
+          context,
+          "No internet connection. Your details are saved on this PC — "
+          "press Next again once you're online.",
+        );
+        return;
       }
-    } catch (_) {}
+    }
+
+    // 4. Finished: Setup won't open again on the next start.
+    if (userId != null) {
+      try {
+        await LocalDbService.saveSettings({'setup_pending': '0'});
+      } catch (_) {}
+      ConnectivityService.instance.syncNow();
+    }
 
     if (!mounted) return;
     Navigator.pushAndRemoveUntil(context,
@@ -168,10 +257,10 @@ class _CompleteProfileScreenState extends State<CompleteProfileScreen> {
         child: SizedBox(width: 320, child: Column(mainAxisSize: MainAxisSize.min, children: [
           Padding(
             padding: const EdgeInsets.fromLTRB(20,20,20,12),
-            child: Text('Country Code', style: GoogleFonts.manrope(
-                fontSize: 15, fontWeight: FontWeight.w700, color: _dark)),
+            child: Text('Country Code', style: GoogleFonts.inter(
+                fontSize: 15, fontWeight: FontWeight.w700, color: AuthPalette.ink)),
           ),
-          const Divider(height: 1, color: Color(0xFFF1F5F9)),
+          const Divider(height: 1, color: AuthPalette.line),
           ConstrainedBox(
             constraints: const BoxConstraints(maxHeight: 340),
             child: ListView.builder(
@@ -181,13 +270,14 @@ class _CompleteProfileScreenState extends State<CompleteProfileScreen> {
                 final sel = _countryCode == c.code && _countryFlag == c.flag;
                 return ListTile(
                   dense: true,
+                  hoverColor: AuthPalette.field,
                   leading: Text(c.flag, style: const TextStyle(fontSize: 20)),
                   title: Text('${c.name}  ${c.code}',
                       style: GoogleFonts.inter(fontSize: 13,
                           fontWeight: sel ? FontWeight.w600 : FontWeight.w400,
-                          color: sel ? _navy : const Color(0xFF334155))),
+                          color: sel ? AuthPalette.greenDark : AuthPalette.ink)),
                   trailing: sel ? Container(width: 8, height: 8,
-                      decoration: const BoxDecoration(color: _blue, shape: BoxShape.circle)) : null,
+                      decoration: const BoxDecoration(color: AuthPalette.green, shape: BoxShape.circle)) : null,
                   onTap: () => Navigator.pop(context, i),
                 );
               },
@@ -207,421 +297,389 @@ class _CompleteProfileScreenState extends State<CompleteProfileScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: Colors.white,
-      body: Row(children: [
-        // ── Left panel ──────────────────────────────────────────────────────
-        SizedBox(
-          width: 280,
-          child: Container(
-            color: _navyD,
-            child: Stack(children: [
-              Positioned(bottom: -80, right: -80,
-                child: Container(width: 280, height: 280,
-                  decoration: BoxDecoration(shape: BoxShape.circle,
-                    color: Colors.white.withValues(alpha: 0.03)))),
-              Positioned(top: 100, left: -60,
-                child: Container(width: 200, height: 200,
-                  decoration: BoxDecoration(shape: BoxShape.circle,
-                    color: Colors.white.withValues(alpha: 0.025)))),
-              Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(32, 36, 32, 0),
-                  child: Row(children: [
-                    Container(width: 30, height: 30,
-                      decoration: BoxDecoration(
-                        color: Colors.white.withValues(alpha: 0.12),
-                        borderRadius: BorderRadius.circular(7)),
-                      child: const Icon(Icons.point_of_sale_rounded,
-                          color: Colors.white, size: 16)),
-                    const SizedBox(width: 10),
-                    Text('BillCat', style: GoogleFonts.manrope(
-                        fontSize: 16, fontWeight: FontWeight.w700, color: Colors.white)),
-                  ]),
-                ),
-                const SizedBox(height: 56),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 32),
-                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                    Text('One last\nstep.', style: GoogleFonts.manrope(
-                        fontSize: 32, fontWeight: FontWeight.w800,
-                        color: Colors.white, height: 1.15)),
-                    const SizedBox(height: 14),
-                    Text('Set up your business profile to personalise your workspace.',
-                        style: GoogleFonts.inter(fontSize: 12, fontWeight: FontWeight.w300,
-                            color: Colors.white54, height: 1.65)),
-                  ]),
-                ),
-                const SizedBox(height: 44),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 32),
-                  child: Column(children: [
-                    _step('1', 'Create Account', done: true),
-                    _stepLine(),
-                    _step('2', 'Business Profile', active: true),
-                    _stepLine(),
-                    _step('3', 'Start Billing', dim: true),
-                  ]),
-                ),
-                const Spacer(),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(32, 0, 32, 32),
-                  child: Text('Your data is encrypted\nand stored securely.',
-                      style: GoogleFonts.inter(fontSize: 11, fontWeight: FontWeight.w300,
-                          color: Colors.white24, height: 1.6)),
-                ),
-              ]),
-            ]),
-          ),
+      body: AuthSplitLayout(
+        brandFlex: 1,
+        formFlex: 2,
+        // Arriving from the code screen, its panels morph into these.
+        swap: true,
+        brand: const AuthBrandPanel(
+          step: 2,
+          line1: 'One last',
+          line2: 'step.',
+          headlineSize: 48,
+          footer: AuthSecureNote(),
         ),
-
-        // ── Right panel ──────────────────────────────────────────────────────
-        Expanded(
-          child: Container(
-            color: _bg,
+        form: AuthGradientPanel(
+          alignment: Alignment.topCenter,
+          padding: const EdgeInsets.fromLTRB(44, 36, 44, 36),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 820),
             child: Form(
               key: _formKey,
-              child: Column(children: [
-                Expanded(
-                  child: SingleChildScrollView(
-                    padding: const EdgeInsets.fromLTRB(44, 40, 44, 24),
-                    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                      Text('Complete Your Profile',
-                          style: GoogleFonts.manrope(fontSize: 21,
-                              fontWeight: FontWeight.w800, color: _dark)),
-                      const SizedBox(height: 3),
-                      Text('Fill in your business details to get started.',
-                          style: GoogleFonts.inter(fontSize: 13, color: _sub)),
-                      const SizedBox(height: 24),
-
-                      // ── Business Profile ────────────────────────────────
-                      _card(
-                        icon: Icons.storefront_outlined,
-                        title: 'Business Profile',
-                        child: Column(children: [
-                          Row(crossAxisAlignment: CrossAxisAlignment.center, children: [
-                            // Circular profile pic
-                            Column(children: [
-                              GestureDetector(
-                                onTap: _pickLogo,
-                                child: Stack(children: [
-                                  Container(
-                                    width: 76, height: 76,
-                                    decoration: BoxDecoration(
-                                      shape: BoxShape.circle,
-                                      color: _logoPath != null ? Colors.transparent : _navy,
-                                      border: Border.all(
-                                          color: _logoPath != null ? _bdr : Colors.transparent,
-                                          width: 2),
-                                      boxShadow: [BoxShadow(
-                                          color: _navy.withValues(alpha: 0.18),
-                                          blurRadius: 10, offset: const Offset(0, 3))],
-                                      image: _logoPath != null
-                                          ? DecorationImage(
-                                              image: FileImage(File(_logoPath!)),
-                                              fit: BoxFit.cover)
-                                          : null,
-                                    ),
-                                    child: _logoPath == null
-                                        ? const Icon(Icons.storefront_outlined,
-                                            color: Colors.white, size: 28)
-                                        : null,
-                                  ),
-                                  Positioned(right: 0, bottom: 0,
-                                    child: Container(
-                                      width: 22, height: 22,
-                                      decoration: BoxDecoration(
-                                        color: _navy, shape: BoxShape.circle,
-                                        border: Border.all(color: Colors.white, width: 1.5)),
-                                      child: const Icon(Icons.camera_alt_rounded,
-                                          color: Colors.white, size: 11),
-                                    ),
-                                  ),
-                                ]),
-                              ),
-                              const SizedBox(height: 6),
-                              Text('Logo', style: GoogleFonts.inter(
-                                  fontSize: 10, fontWeight: FontWeight.w600,
-                                  color: _sub)),
-                            ]),
-                            const SizedBox(width: 20),
-                            Expanded(child: Row(children: [
-                              Expanded(child: _field('Business Name', _bizCtrl,
-                                  hint: 'Acme Corp.',
-                                  validator: (v) => v!.trim().isEmpty ? 'Required' : null)),
-                              const SizedBox(width: 12),
-                              Expanded(child: _field('Owner Name', _ownerCtrl,
-                                  hint: 'John Doe')),
-                            ])),
-                          ]),
-                          const SizedBox(height: 14),
-                          _field('Work Email', _emailCtrl,
-                              hint: 'billing@yourcompany.com',
-                              icon: Icons.alternate_email_rounded,
-                              validator: (v) => v!.isNotEmpty && !v.contains('@')
-                                  ? 'Invalid email' : null),
-                        ]),
-                      ),
-                      const SizedBox(height: 12),
-
-                      // ── Location ─────────────────────────────────────────
-                      _card(
-                        icon: Icons.location_on_outlined,
-                        title: 'Location',
-                        child: Column(children: [
-                          // Phone + Street Address
-                          Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                            Expanded(child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                _lbl('Phone Number'),
-                                const SizedBox(height: 6),
-                                Row(children: [
-                                  GestureDetector(
-                                    onTap: _pickCode,
-                                    child: Container(
-                                      height: 42,
-                                      padding: const EdgeInsets.symmetric(horizontal: 10),
-                                      decoration: BoxDecoration(
-                                        color: Colors.white,
-                                        border: Border.all(color: _bdr),
-                                        borderRadius: BorderRadius.circular(8)),
-                                      child: Row(mainAxisSize: MainAxisSize.min, children: [
-                                        Text(_countryFlag,
-                                            style: const TextStyle(fontSize: 16)),
-                                        const SizedBox(width: 5),
-                                        Text(_countryCode,
-                                            style: GoogleFonts.inter(fontSize: 13,
-                                                fontWeight: FontWeight.w600, color: _dark)),
-                                        const SizedBox(width: 3),
-                                        const Icon(Icons.keyboard_arrow_down_rounded,
-                                            size: 13, color: _muted),
-                                      ]),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 8),
-                                  Expanded(child: SizedBox(
-                                    height: 42,
-                                    child: TextFormField(
-                                      controller: _phoneCtrl,
-                                      keyboardType: TextInputType.phone,
-                                      inputFormatters: [
-                                        FilteringTextInputFormatter.digitsOnly,
-                                        LengthLimitingTextInputFormatter(12),
-                                      ],
-                                      style: GoogleFonts.inter(fontSize: 13, color: _dark),
-                                      decoration: _dec('98765 00000'),
-                                    ),
-                                  )),
-                                ]),
-                              ],
-                            )),
-                            const SizedBox(width: 12),
-                            Expanded(child: _field('Street Address', _addrCtrl,
-                                hint: '123 Main Street, Ste 400')),
-                          ]),
-                          const SizedBox(height: 12),
-                          // City + Country
-                          Row(children: [
-                            Expanded(child: _field('City', _cityCtrl, hint: 'Mumbai')),
-                            const SizedBox(width: 12),
-                            Expanded(child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                _lbl('Country'),
-                                const SizedBox(height: 6),
-                                _drop<String>(
-                                  value: _country,
-                                  items: _countryList,
-                                  display: (c) => c,
-                                  onChange: (v) => setState(() => _country = v!),
-                                ),
-                              ],
-                            )),
-                            const SizedBox(width: 12),
-                            Expanded(child: _field('Postal Code', _postalCtrl,
-                                hint: '110001',
-                                formatters: [FilteringTextInputFormatter.digitsOnly])),
-                          ]),
-                        ]),
-                      ),
-                      const SizedBox(height: 12),
-
-                      // ── Currency ─────────────────────────────────────────
-                      _card(
-                        icon: Icons.currency_exchange_rounded,
-                        title: 'Currency',
-                        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                          _lbl('Operational Currency'),
-                          const SizedBox(height: 6),
-                          _drop<String>(
-                            value: _currency,
-                            items: _currencies.map((c) => c.code).toList(),
-                            display: (code) {
-                              final c = _currencies.firstWhere((x) => x.code == code);
-                              return '${c.sym}  ${c.code} — ${c.name}';
-                            },
-                            onChange: (v) => setState(() => _currency = v!),
-                          ),
-                        ]),
-                      ),
-                      const SizedBox(height: 28),
-                    ]),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    'Setup your business profile',
+                    style: AuthText.title.copyWith(fontSize: 34),
                   ),
-                ),
-
-                // ── Bottom bar ───────────────────────────────────────────
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 44, vertical: 14),
-                  decoration: const BoxDecoration(
-                    color: Colors.white,
-                    border: Border(top: BorderSide(color: Color(0xFFF1F5F9)))),
-                  child: Row(children: [
-                    const Icon(Icons.lock_outline_rounded, size: 12, color: _muted),
-                    const SizedBox(width: 6),
-                    Text('Data is encrypted and stored securely.',
-                        style: GoogleFonts.inter(fontSize: 11, color: _muted)),
-                    const Spacer(),
-                    SizedBox(
-                      height: 42,
-                      child: ElevatedButton(
-                        onPressed: _isLoading ? null : _next,
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: _navy,
-                          disabledBackgroundColor: _navy.withValues(alpha: 0.6),
-                          foregroundColor: Colors.white,
-                          shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(8)),
-                          elevation: 0,
-                          padding: const EdgeInsets.symmetric(horizontal: 32),
-                        ),
-                        child: _isLoading
-                            ? const SizedBox(width: 16, height: 16,
-                                child: CircularProgressIndicator(
-                                    color: Colors.white, strokeWidth: 2))
-                            : Row(mainAxisSize: MainAxisSize.min, children: [
-                                Text('Next', style: GoogleFonts.inter(
-                                    fontSize: 13, fontWeight: FontWeight.w700)),
-                                const SizedBox(width: 8),
-                                const Icon(Icons.arrow_forward_rounded, size: 15),
-                              ]),
-                      ),
-                    ),
-                  ]),
-                ),
-              ]),
+                  const SizedBox(height: 20),
+                  _profileCard(),
+                  const SizedBox(height: 18),
+                  _locationCard(),
+                  const SizedBox(height: 18),
+                  _currencyCard(),
+                  const SizedBox(height: 18),
+                  _nextCard(),
+                ],
+              ),
             ),
           ),
         ),
-      ]),
+      ),
     );
   }
 
-  // ── Helpers ──────────────────────────────────────────────────────────────────
+  // ── Cards ────────────────────────────────────────────────────────────────────
 
-  Widget _step(String num, String label, {bool done=false, bool active=false, bool dim=false}) =>
-    Row(children: [
-      Container(
-        width: 26, height: 26,
-        decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          color: done ? _blue : active
-              ? Colors.white.withValues(alpha: 0.14) : Colors.white.withValues(alpha: 0.05),
-          border: Border.all(color: done ? _blue : active
-              ? Colors.white.withValues(alpha: 0.35) : Colors.white.withValues(alpha: 0.08)),
+  /// The logo beside the business and owner names, then the category.
+  Widget _profileCard() => AuthSectionCard(
+    icon: Icons.storefront_outlined,
+    title: 'Business Profile',
+    child: Row(
+      children: [
+        _logoPicker(),
+        const SizedBox(width: 24),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(
+                    child: _field(
+                      'Business name',
+                      _bizCtrl,
+                      hint: 'BillCat Store',
+                      validator: (v) => v!.trim().isEmpty ? 'Required' : null,
+                    ),
+                  ),
+                  const SizedBox(width: 16),
+                  Expanded(
+                    child: _field('Owner name', _ownerCtrl, hint: 'Good Name'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 18),
+              _labelled(
+                'Business category',
+                AuthSelect(
+                  value: _category,
+                  options: [for (final c in _businessCategories) (c, c)],
+                  onChanged: (v) => setState(() => _category = v),
+                ),
+              ),
+            ],
+          ),
         ),
-        child: Center(child: done
-            ? const Icon(Icons.check_rounded, size: 12, color: Colors.white)
-            : Text(num, style: GoogleFonts.inter(fontSize: 11, fontWeight: FontWeight.w700,
-                color: active ? Colors.white : Colors.white38))),
-      ),
-      const SizedBox(width: 10),
-      Text(label, style: GoogleFonts.inter(fontSize: 12,
-          fontWeight: active ? FontWeight.w600 : FontWeight.w400,
-          color: active ? Colors.white : dim ? Colors.white24 : Colors.white54)),
-    ]);
-
-  Widget _stepLine() => Padding(
-    padding: const EdgeInsets.only(left: 12, top: 4, bottom: 4),
-    child: Container(width: 1, height: 18, color: Colors.white.withValues(alpha: 0.1)));
-
-  Widget _card({required IconData icon, required String title, required Widget child}) =>
-    Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: _bdr),
-        boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.03),
-            blurRadius: 6, offset: const Offset(0, 2))],
-      ),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Row(children: [
-          Container(width: 28, height: 28,
-            decoration: BoxDecoration(
-              color: _navy.withValues(alpha: 0.07),
-              borderRadius: BorderRadius.circular(7)),
-            child: Icon(icon, size: 14, color: _navy)),
-          const SizedBox(width: 10),
-          Text(title, style: GoogleFonts.manrope(fontSize: 13,
-              fontWeight: FontWeight.w700, color: _dark)),
-        ]),
-        const SizedBox(height: 18),
-        child,
-      ]),
-    );
-
-  Widget _lbl(String t) => Text(t, style: GoogleFonts.inter(
-      fontSize: 11, fontWeight: FontWeight.w500, color: _sub));
-
-  Widget _field(String label, TextEditingController ctrl, {
-    String hint = '', IconData? icon,
-    String? Function(String?)? validator,
-    List<TextInputFormatter>? formatters,
-  }) => Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-    _lbl(label),
-    const SizedBox(height: 6),
-    TextFormField(controller: ctrl, validator: validator,
-        inputFormatters: formatters,
-        style: GoogleFonts.inter(fontSize: 13, color: _dark),
-        decoration: _dec(hint, icon: icon)),
-  ]);
-
-  InputDecoration _dec(String hint, {IconData? icon}) => InputDecoration(
-    hintText: hint,
-    hintStyle: GoogleFonts.inter(color: _hint, fontSize: 13),
-    prefixIcon: icon != null ? Icon(icon, size: 15, color: _muted) : null,
-    isDense: true,
-    contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
-    filled: true, fillColor: Colors.white,
-    border: OutlineInputBorder(borderRadius: BorderRadius.circular(8),
-        borderSide: const BorderSide(color: _bdr)),
-    enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(8),
-        borderSide: const BorderSide(color: _bdr)),
-    focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(8),
-        borderSide: const BorderSide(color: _navy, width: 1.5)),
-    errorBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(8),
-        borderSide: const BorderSide(color: Color(0xFFEF4444))),
-    focusedErrorBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(8),
-        borderSide: const BorderSide(color: Color(0xFFEF4444), width: 1.5)),
+      ],
+    ),
   );
 
-  Widget _drop<T>({required T value, required List<T> items,
-    required String Function(T) display, required void Function(T?) onChange}) =>
-    Container(
-      height: 42,
-      decoration: BoxDecoration(color: Colors.white,
-          border: Border.all(color: _bdr), borderRadius: BorderRadius.circular(8)),
-      padding: const EdgeInsets.symmetric(horizontal: 12),
-      child: DropdownButtonHideUnderline(
-        child: DropdownButton<T>(
-          value: value, isExpanded: true,
-          icon: const Icon(Icons.keyboard_arrow_down_rounded, size: 15, color: _muted),
-          style: GoogleFonts.inter(fontSize: 13, color: _dark),
-          items: items.map((i) => DropdownMenuItem<T>(value: i,
-              child: Text(display(i),
-                  style: GoogleFonts.inter(fontSize: 13, color: _dark)))).toList(),
-          onChanged: onChange,
+  /// Phone number and street address, then country and postal code.
+  Widget _locationCard() => AuthSectionCard(
+    icon: Icons.location_on_outlined,
+    title: 'Location',
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(
+              child: _labelled(
+                'Phone number',
+                Row(
+                  children: [
+                    _codeBox(),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: AuthTextField(
+                        controller: _phoneCtrl,
+                        hint: '98765 00000',
+                        keyboardType: TextInputType.phone,
+                        // Enter moves on to the next field.
+                        textInputAction: TextInputAction.next,
+                        inputFormatters: [
+                          FilteringTextInputFormatter.digitsOnly,
+                          LengthLimitingTextInputFormatter(12),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(width: 16),
+            Expanded(
+              child: _field(
+                'Street address',
+                _addrCtrl,
+                hint: '123 Market Road, Suite 400',
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 18),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(
+              child: _labelled(
+                'Country',
+                AuthSelect(
+                  value: _country,
+                  options: [for (final c in _countryList) (c, c)],
+                  onChanged: (v) => setState(() => _country = v),
+                ),
+              ),
+            ),
+            const SizedBox(width: 16),
+            Expanded(
+              child: _field(
+                'Postal code',
+                _postalCtrl,
+                hint: '400001',
+                formatters: [FilteringTextInputFormatter.digitsOnly],
+              ),
+            ),
+          ],
+        ),
+      ],
+    ),
+  );
+
+  /// Default currency, state and GSTIN side by side.
+  Widget _currencyCard() => AuthSectionCard(
+    icon: Icons.currency_exchange_rounded,
+    title: 'Currency',
+    child: Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Expanded(
+          child: _labelled(
+            'Default currency',
+            AuthSelect(
+              value: _currency,
+              options: [
+                for (final c in _currencies)
+                  (c.code, '${c.code} (${c.sym}) — ${c.name}'),
+              ],
+              onChanged: (v) => setState(() => _currency = v),
+            ),
+          ),
+        ),
+        const SizedBox(width: 16),
+        Expanded(
+          child: _labelled(
+            'State',
+            // Typing a state's first letter jumps to it.
+            AuthSelect(
+              value: _state ?? '',
+              hint: 'Select state',
+              options: [
+                for (final s in _stateCodes.entries) (s.key, '${s.key} (${s.value})'),
+              ],
+              onChanged: (v) => setState(() => _state = v),
+            ),
+          ),
+        ),
+        const SizedBox(width: 16),
+        Expanded(
+          child: _field(
+            'GSTIN (optional)',
+            _gstinCtrl,
+            hint: '27AABCU9603R1ZM',
+            // State code, PAN and check character, and that it is from the
+            // State beside it.
+            validator: (v) => gstinProblem(v ?? '', state: _state ?? ''),
+            formatters: [
+              FilteringTextInputFormatter.allow(RegExp('[0-9A-Za-z]')),
+              LengthLimitingTextInputFormatter(15),
+            ],
+            capitalization: TextCapitalization.characters,
+          ),
+        ),
+      ],
+    ),
+  );
+
+  /// The optional referral code, with Next at its bottom right.
+  Widget _nextCard() => AuthSectionCard(
+    padding: const EdgeInsets.fromLTRB(26, 22, 26, 22),
+    child: Row(
+      crossAxisAlignment: CrossAxisAlignment.end,
+      children: [
+        Expanded(
+          child: _field(
+            'Referral code (optional)',
+            _referralCtrl,
+            hint: 'BILLCAT50',
+            capitalization: TextCapitalization.characters,
+          ),
+        ),
+        const SizedBox(width: 18),
+        AuthPrimaryButton(
+          label: 'Next',
+          width: 150,
+          onPressed: _isLoading ? null : _next,
+          loading: _isLoading,
+        ),
+      ],
+    ),
+  );
+
+  // ── Helpers ──────────────────────────────────────────────────────────────────
+
+  /// The round logo picker: the picked image, or a storefront until one is
+  /// chosen, with a camera badge. Tapping it opens [_pickLogo].
+  Widget _logoPicker() => Column(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          onTap: _pickLogo,
+          child: Stack(
+            children: [
+              Container(
+                width: 80,
+                height: 80,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: AuthPalette.field,
+                  border: Border.all(color: AuthPalette.fieldBorder, width: 2),
+                  image: _logoPath != null
+                      ? DecorationImage(
+                          image: FileImage(File(_logoPath!)),
+                          fit: BoxFit.cover,
+                        )
+                      : null,
+                ),
+                child: _logoPath == null
+                    ? const Icon(
+                        Icons.storefront_outlined,
+                        size: 38,
+                        color: AuthPalette.greenDark,
+                      )
+                    : null,
+              ),
+              Positioned(
+                right: 0,
+                bottom: 0,
+                child: Container(
+                  width: 26,
+                  height: 26,
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: AuthPalette.fieldBorder,
+                      width: 1.2,
+                    ),
+                    boxShadow: const [
+                      BoxShadow(
+                        color: Color(0x1F1B1F17),
+                        blurRadius: 8,
+                        offset: Offset(0, 2),
+                      ),
+                    ],
+                  ),
+                  child: const Icon(
+                    Icons.camera_alt_rounded,
+                    size: 16,
+                    color: AuthPalette.ink,
+                  ),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
-    );
+      const SizedBox(height: 10),
+      Text('LOGO', style: AuthText.label),
+    ],
+  );
+
+  /// The country-code picker beside the phone number, in a box shaped like
+  /// the fields: the flag's letters and the code. Tapping it opens
+  /// [_pickCode].
+  Widget _codeBox() => MouseRegion(
+    cursor: SystemMouseCursors.click,
+    child: GestureDetector(
+      onTap: _pickCode,
+      behavior: HitTestBehavior.opaque,
+      child: SizedBox(
+        width: 112,
+        // Padded like AuthDropdown, so it stands as tall as the fields.
+        child: InputDecorator(
+          decoration: authInputDecoration().copyWith(
+            contentPadding: const EdgeInsets.fromLTRB(14, 12, 8, 12),
+          ),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '$_countryLetters  $_countryCode',
+                  style: AuthText.input,
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.fade,
+                ),
+              ),
+              const Icon(
+                Icons.keyboard_arrow_down_rounded,
+                size: 18,
+                color: AuthPalette.ink,
+              ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+
+  /// The letters [_countryFlag] spells, e.g. 'IN': each regional-indicator
+  /// symbol of the flag emoji maps to 'A'..'Z'.
+  String get _countryLetters => String.fromCharCodes([
+    for (final r in _countryFlag.runes)
+      if (r >= 0x1F1E6 && r <= 0x1F1FF) 0x41 + r - 0x1F1E6,
+  ]);
+
+  /// [field] under its label.
+  Widget _labelled(String label, Widget field) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [AuthLabel(label), field],
+  );
+
+  Widget _field(
+    String label,
+    TextEditingController ctrl, {
+    String hint = '',
+    String? Function(String?)? validator,
+    List<TextInputFormatter>? formatters,
+    TextCapitalization capitalization = TextCapitalization.none,
+  }) => _labelled(
+    label,
+    AuthTextField(
+      controller: ctrl,
+      hint: hint,
+      validator: validator,
+      inputFormatters: formatters,
+      textCapitalization: capitalization,
+      // Enter moves on to the next field (the last one, to Next).
+      textInputAction: TextInputAction.next,
+    ),
+  );
 }

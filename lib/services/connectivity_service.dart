@@ -7,6 +7,7 @@ import '../models/customer.dart';
 import '../models/product.dart';
 import '../models/product_variant.dart';
 import '../models/purchase.dart';
+import '../models/quotation.dart';
 import '../models/transaction_record.dart';
 import 'local_db_service.dart';
 
@@ -817,6 +818,56 @@ class ConnectivityService extends ChangeNotifier {
       } catch (e) {
         debugPrint('Settings sync error: $e');
       }
+
+      // ── Push quotation deletions, then quotations ────────────────────────
+      // Last, and with their local reads inside their own try, so nothing
+      // about quotations can hold up any other table. Until
+      // add_quotations.sql has been run on the project these just fail
+      // here, and the rows wait locally (synced = 0) for the next run.
+      if (_staleUser(userId)) return;
+      try {
+        final pendingQuotationDeletes =
+            await LocalDbService.getPendingDeleteQuotationIds();
+        if (pendingQuotationDeletes.isNotEmpty) {
+          final removed = await client
+              .from('quotations')
+              .delete()
+              .inFilter('id', pendingQuotationDeletes)
+              .eq('user_id', userId)
+              .select('id');
+          for (final row in removed) {
+            final id = row['id'] as String?;
+            if (id != null) await LocalDbService.purgeDeletedQuotation(id);
+          }
+        }
+      } catch (e) {
+        debugPrint('Quotation delete sync error: $e');
+      }
+      if (_staleUser(userId)) return;
+      try {
+        final (unsyncedQuotations, quotationRevs) =
+            await LocalDbService.getUnsyncedQuotationsWithRev();
+        if (unsyncedQuotations.isNotEmpty) {
+          await client
+              .from('quotations')
+              .upsert(
+                unsyncedQuotations.map((q) => q.toCloudRow(userId)).toList(),
+              );
+          for (final q in unsyncedQuotations) {
+            await LocalDbService.markSyncedIfRev(
+              'quotations',
+              'id',
+              q.id,
+              quotationRevs[q.id] ?? 0,
+            );
+          }
+          debugPrint(
+            'PUSH: quotations ok (${unsyncedQuotations.length} rows)',
+          );
+        }
+      } catch (e) {
+        debugPrint('Quotation sync error: $e');
+      }
     } finally {
       _isSyncing = false;
       notifyListeners();
@@ -949,12 +1000,50 @@ class ConnectivityService extends ChangeNotifier {
       await _pullCategories(client, userId);
       if (_staleUser(userId)) return;
       await _pullSettings(client, userId);
+      if (_staleUser(userId)) return;
+      await _pullQuotations(client, userId);
     } finally {
       _pullInFlight = false;
       _liveIdsDuringPull.clear();
     }
 
     notifyListeners();
+  }
+
+  /// Quotations alone, just before a new quotation takes its number, so a
+  /// number another till has issued since the last pull isn't issued again.
+  /// Queued on the chain like every pull.
+  Future<void> pullQuotations() => _serial(() async {
+    final userId = Supabase.instance.client.auth.currentUser?.id;
+    if (userId == null) return;
+    await _pullQuotations(Supabase.instance.client, userId);
+  });
+
+  // Quotations have no realtime binding (one table the server can't
+  // subscribe to would silence the shared channel for every table), so
+  // other tills' quotations arrive here, on each pull.
+  Future<void> _pullQuotations(SupabaseClient client, String userId) async {
+    try {
+      if (_staleUser(userId)) return;
+      final rows = await client
+          .from('quotations')
+          .select()
+          .eq('user_id', userId);
+      final quotations = (rows as List)
+          .map((r) => Quotation.fromMap(Map<String, dynamic>.from(r as Map)))
+          .toList();
+      if (_staleUser(userId)) return;
+      await LocalDbService.insertQuotationsSynced(quotations);
+      await LocalDbService.reconcileTableWithCloud(
+        'quotations',
+        quotations.map((q) => q.id).toSet(),
+      );
+      debugPrint('PULL: quotations ok (${quotations.length} rows)');
+    } catch (e) {
+      // Expected until add_quotations.sql has been run on the project; the
+      // rest of the pull is unaffected because each table has its own try.
+      debugPrint('PULL: quotations FAILED: $e');
+    }
   }
 
   Future<void> _pullCategories(SupabaseClient client, String userId) async {

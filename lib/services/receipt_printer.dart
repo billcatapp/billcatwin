@@ -7,6 +7,23 @@ import 'package:printing/printing.dart';
 export 'package:printing/printing.dart' show Printer;
 import '../models/transaction_record.dart';
 
+/// What turns a bill layout into a quotation: the day its prices hold till,
+/// and the customer's GSTIN and address (a bill carries neither). Given one,
+/// a layout says Quotation where a bill says Tax Invoice, and leaves out
+/// what only a paid bill has — payment mode, amount received, balance,
+/// change — and the Ship To box.
+class QuotationDetails {
+  const QuotationDetails({
+    required this.validTill,
+    this.customerGstin = '',
+    this.customerAddress = '',
+  });
+
+  final DateTime validTill;
+  final String customerGstin;
+  final String customerAddress;
+}
+
 class ReceiptPrinter {
   static pw.Font? _regular;
   static pw.Font? _bold;
@@ -102,6 +119,41 @@ class ReceiptPrinter {
       bytes: pdfBytes,
       filename: 'Receipt-${tx.displayInvoice.replaceAll('#', '')}.pdf',
     );
+  }
+
+  /// A quotation printed in one of the A4 bill layouts (Classic, Simple,
+  /// Modern, GST, Landscape), from [tx] holding its lines and totals the
+  /// way a bill holds them. Without [QuotationDetails] those layouts print
+  /// bills exactly as before; [buildPdf] never passes any.
+  static Future<Uint8List> buildQuotationPdf(
+    TransactionRecord tx, {
+    required QuotationDetails quotation,
+    required String layout,
+    required String storeName,
+    required String storeAddress,
+    String storePhone = '',
+    String storeEmail = '',
+    String storeGstin = '',
+    String storeState = '',
+    required String receiptFooter,
+    required String taxLabel,
+    required String taxRate,
+    required String currencySymbol,
+    String storeTerms = '',
+    String logoPath = '',
+  }) {
+    switch (layout) {
+      case 'Simple':
+        return _buildSimplePdf(tx, storeName: storeName, storeAddress: storeAddress, storePhone: storePhone, storeEmail: storeEmail, storeGstin: storeGstin, receiptFooter: receiptFooter, taxLabel: taxLabel, taxRate: taxRate, currencySymbol: currencySymbol, storeTerms: storeTerms, logoPath: logoPath, quotation: quotation);
+      case 'Modern':
+        return _buildModern4Pdf(tx, storeName: storeName, storeAddress: storeAddress, storePhone: storePhone, storeEmail: storeEmail, storeGstin: storeGstin, receiptFooter: receiptFooter, taxLabel: taxLabel, taxRate: taxRate, currencySymbol: currencySymbol, storeTerms: storeTerms, logoPath: logoPath, quotation: quotation);
+      case 'GST':
+        return _buildGstPdf(tx, storeName: storeName, storeAddress: storeAddress, storePhone: storePhone, storeEmail: storeEmail, storeGstin: storeGstin, receiptFooter: receiptFooter, taxLabel: taxLabel, taxRate: taxRate, currencySymbol: currencySymbol, storeTerms: storeTerms, logoPath: logoPath, quotation: quotation);
+      case 'Landscape':
+        return _buildLandscapePdf(tx, storeName: storeName, storeAddress: storeAddress, storePhone: storePhone, storeEmail: storeEmail, storeGstin: storeGstin, receiptFooter: receiptFooter, taxLabel: taxLabel, taxRate: taxRate, currencySymbol: currencySymbol, storeTerms: storeTerms, logoPath: logoPath, quotation: quotation);
+      default:
+        return _buildClassicInvoicePdf(tx, storeName: storeName, storeAddress: storeAddress, storePhone: storePhone, storeEmail: storeEmail, storeGstin: storeGstin, storeState: storeState, receiptFooter: receiptFooter, taxLabel: taxLabel, taxRate: taxRate, currencySymbol: currencySymbol, storeTerms: storeTerms, logoPath: logoPath, quotation: quotation);
+    }
   }
 
   static Future<Uint8List> buildPdf(
@@ -859,7 +911,9 @@ class ReceiptPrinter {
     required String currencySymbol,
     String storeTerms = '',
     String logoPath = '',
+    QuotationDetails? quotation,
   }) async {
+    final q = quotation;
     await preWarm();
     final r = _regular!;
     final b = _bold!;
@@ -949,7 +1003,7 @@ class ReceiptPrinter {
           pw.Container(
             decoration: const pw.BoxDecoration(border: pw.Border(bottom: grey4)),
             padding: const pw.EdgeInsets.symmetric(vertical: 6),
-            child: pw.Center(child: tx_('Tax Invoice', f: b, s: fs + 1)),
+            child: pw.Center(child: tx_(q == null ? 'Tax Invoice' : 'Quotation', f: b, s: fs + 1)),
           ),
 
           // ── Company info (left) | Invoice details (right) ─────────────
@@ -1003,10 +1057,13 @@ class ReceiptPrinter {
               pw.Padding(
                 padding: const pw.EdgeInsets.all(10),
                 child: pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
-                  detRow('Invoice No.', invoiceNo),
+                  detRow(q == null ? 'Invoice No.' : 'Quotation No.', invoiceNo),
                   detRow('Date', _fmtDate(tx.createdAt)),
-                  detRow('Time', _fmtTime(tx.createdAt)),
-                  detRow('Due Date', _fmtDate(tx.createdAt)),
+                  if (q == null) ...[
+                    detRow('Time', _fmtTime(tx.createdAt)),
+                    detRow('Due Date', _fmtDate(tx.createdAt)),
+                  ] else
+                    detRow('Valid till', _fmtDate(q.validTill)),
                 ]),
               ),
             ])],
@@ -1017,7 +1074,7 @@ class ReceiptPrinter {
             pw.Container(
               decoration: pw.BoxDecoration(color: PdfColors.grey200, border: pw.Border(bottom: grey4)),
               padding: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-              child: tx_('Bill To:', f: b, s: fs - 0.5),
+              child: tx_(q == null ? 'Bill To:' : 'Quotation To:', f: b, s: fs - 0.5),
             ),
             pw.Container(
               decoration: const pw.BoxDecoration(border: pw.Border(bottom: grey4)),
@@ -1027,13 +1084,17 @@ class ReceiptPrinter {
                 pw.SizedBox(height: 3),
                 if (tx.customerPhone != null && tx.customerPhone!.isNotEmpty)
                   tx_('Contact No.: ${tx.customerPhone}', s: fs - 1.5, c: PdfColors.grey700),
+                if (q != null && q.customerGstin.isNotEmpty)
+                  tx_('GSTIN: ${q.customerGstin}', s: fs - 1.5, c: PdfColors.grey700),
+                if (q != null && q.customerAddress.isNotEmpty)
+                  tx_(q.customerAddress, s: fs - 1.5, c: PdfColors.grey700),
                 pw.SizedBox(height: 6),
               ]),
             ),
           ]),
 
           // ── Ship To (full width) ───────────────────────────────────────
-          pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.stretch, children: [
+          if (q == null) pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.stretch, children: [
             pw.Container(
               decoration: pw.BoxDecoration(color: PdfColors.grey200, border: pw.Border(bottom: grey4)),
               padding: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 5),
@@ -1196,7 +1257,7 @@ class ReceiptPrinter {
                   ]),
                 ),
                 // Payment Mode below tax table
-                pw.Container(
+                if (q == null) pw.Container(
                   decoration: const pw.BoxDecoration(border: pw.Border(top: grey4)),
                   padding: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 5),
                   child: pw.RichText(text: pw.TextSpan(children: [
@@ -1219,15 +1280,17 @@ class ReceiptPrinter {
                   totRow('Total', '$currencySymbol ${tx.total.toStringAsFixed(2)}',
                       bold: true, fs2: fs + 0.5),
                   pw.SizedBox(height: 5),
-                  tx_('Invoice Amount In Words :', f: b, s: fs - 2, c: PdfColors.grey600),
+                  tx_(q == null ? 'Invoice Amount In Words :' : 'Amount In Words :', f: b, s: fs - 2, c: PdfColors.grey600),
                   pw.SizedBox(height: 2),
                   tx_(_numberToWords(tx.total), s: fs - 2.5, c: PdfColors.grey600),
                   pw.SizedBox(height: 4),
-                  totRow('Received', received.toStringAsFixed(2)),
-                  totRow('Balance', '0.00'),
-                  if (changeGiven > 0.005)
-                    totRow('Change', changeGiven.toStringAsFixed(2),
-                        bold: true, vc: PdfColors.green800),
+                  if (q == null) ...[
+                    totRow('Received', received.toStringAsFixed(2)),
+                    totRow('Balance', '0.00'),
+                    if (changeGiven > 0.005)
+                      totRow('Change', changeGiven.toStringAsFixed(2),
+                          bold: true, vc: PdfColors.green800),
+                  ],
                   if (tx.discountAmount > 0)
                     totRow('You Saved', '$currencySymbol ${tx.discountAmount.toStringAsFixed(2)}',
                         bold: true, vc: PdfColors.green800),
@@ -2340,7 +2403,9 @@ class ReceiptPrinter {
     required String currencySymbol,
     String storeTerms = '',
     String logoPath = '',
+    QuotationDetails? quotation,
   }) async {
+    final q = quotation;
     await preWarm();
     final r = _regular!;
     final b = _bold!;
@@ -2436,7 +2501,7 @@ class ReceiptPrinter {
         pw.SizedBox(height: 6),
 
         // ── 2. "Tax Invoice" title ────────────────────────────────────────────
-        pw.Center(child: tx_('Tax Invoice', f: b, s: fs + 3.5, c: PdfColors.blue800)),
+        pw.Center(child: tx_(q == null ? 'Tax Invoice' : 'Quotation', f: b, s: fs + 3.5, c: PdfColors.blue800)),
 
         pw.SizedBox(height: 6),
 
@@ -2445,21 +2510,29 @@ class ReceiptPrinter {
           decoration: pw.BoxDecoration(border: pw.Border.all(color: PdfColors.grey400, width: 0.4)),
           child: pw.Row(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
             // Bill To
-            pw.Expanded(flex: 40, child: pw.Container(
+            pw.Expanded(flex: q == null ? 40 : 70, child: pw.Container(
               decoration: const pw.BoxDecoration(border: pw.Border(right: line4)),
               padding: const pw.EdgeInsets.all(6),
               child: pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
-                tx_('Bill To', f: b, s: fs - 0.5),
+                tx_(q == null ? 'Bill To' : 'Quotation To', f: b, s: fs - 0.5),
                 pw.SizedBox(height: 4),
                 tx_(tx.customerName?.isNotEmpty == true ? tx.customerName! : 'Walk-in Customer', f: b, s: fs - 0.5),
                 if (tx.customerPhone?.isNotEmpty == true) ...[
                   pw.SizedBox(height: 2),
                   tx_('Contact No. : ${tx.customerPhone}', s: fs - 1.5, c: PdfColors.grey700),
                 ],
+                if (q != null && q.customerGstin.isNotEmpty) ...[
+                  pw.SizedBox(height: 2),
+                  tx_('GSTIN : ${q.customerGstin}', s: fs - 1.5, c: PdfColors.grey700),
+                ],
+                if (q != null && q.customerAddress.isNotEmpty) ...[
+                  pw.SizedBox(height: 2),
+                  tx_(q.customerAddress, s: fs - 1.5, c: PdfColors.grey700),
+                ],
               ]),
             )),
             // Ship To
-            pw.Expanded(flex: 30, child: pw.Container(
+            if (q == null) pw.Expanded(flex: 30, child: pw.Container(
               decoration: const pw.BoxDecoration(border: pw.Border(right: line4)),
               padding: const pw.EdgeInsets.all(6),
               child: pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
@@ -2472,11 +2545,15 @@ class ReceiptPrinter {
             pw.Expanded(flex: 30, child: pw.Padding(
               padding: const pw.EdgeInsets.all(6),
               child: pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.end, children: [
-                tx_('Invoice Details', f: b, s: fs - 0.5, a: pw.TextAlign.right),
+                tx_(q == null ? 'Invoice Details' : 'Quotation Details', f: b, s: fs - 0.5, a: pw.TextAlign.right),
                 pw.SizedBox(height: 4),
-                tx_('Invoice No. : $invoiceNo', s: fs - 1.5, c: PdfColors.grey700, a: pw.TextAlign.right),
+                tx_('${q == null ? 'Invoice No.' : 'Quotation No.'} : $invoiceNo', s: fs - 1.5, c: PdfColors.grey700, a: pw.TextAlign.right),
                 pw.SizedBox(height: 2),
                 tx_('Date : $dateStr', s: fs - 1.5, c: PdfColors.grey700, a: pw.TextAlign.right),
+                if (q != null) ...[
+                  pw.SizedBox(height: 2),
+                  tx_('Valid till : ${_fmtDate(q.validTill)}', s: fs - 1.5, c: PdfColors.grey700, a: pw.TextAlign.right),
+                ],
               ]),
             )),
           ]),
@@ -2552,14 +2629,16 @@ class ReceiptPrinter {
             padding: const pw.EdgeInsets.only(right: 8),
             child: pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
               pw.RichText(text: pw.TextSpan(children: [
-                pw.TextSpan(text: 'Invoice Amount in Words: ', style: pw.TextStyle(font: b, fontSize: fs - 1)),
+                pw.TextSpan(text: q == null ? 'Invoice Amount in Words: ' : 'Amount in Words: ', style: pw.TextStyle(font: b, fontSize: fs - 1)),
                 pw.TextSpan(text: '$amtWords Rupees only', style: pw.TextStyle(font: r, fontSize: fs - 1, color: PdfColors.grey700)),
               ])),
-              pw.SizedBox(height: 6),
-              pw.RichText(text: pw.TextSpan(children: [
-                pw.TextSpan(text: 'Payment mode: ', style: pw.TextStyle(font: b, fontSize: fs - 1)),
-                pw.TextSpan(text: tx.paymentMethod.isNotEmpty ? '${tx.paymentMethod[0].toUpperCase()}${tx.paymentMethod.substring(1)}' : '', style: pw.TextStyle(font: r, fontSize: fs - 1, color: PdfColors.grey700)),
-              ])),
+              if (q == null) ...[
+                pw.SizedBox(height: 6),
+                pw.RichText(text: pw.TextSpan(children: [
+                  pw.TextSpan(text: 'Payment mode: ', style: pw.TextStyle(font: b, fontSize: fs - 1)),
+                  pw.TextSpan(text: tx.paymentMethod.isNotEmpty ? '${tx.paymentMethod[0].toUpperCase()}${tx.paymentMethod.substring(1)}' : '', style: pw.TextStyle(font: r, fontSize: fs - 1, color: PdfColors.grey700)),
+                ])),
+              ],
               if (storeTerms.isNotEmpty) ...[
                 pw.SizedBox(height: 6),
                 pw.RichText(text: pw.TextSpan(children: [
@@ -2576,8 +2655,10 @@ class ReceiptPrinter {
             if (_handRoundOff(tx) > 0) totRow('Round off', '- ${fmt(_handRoundOff(tx))}'),
             if (tx.taxAmount > 0)      totRow(taxLabel.isNotEmpty ? taxLabel : 'Tax', fmt(tx.taxAmount)),
             totRow('Total',    fmt(tx.total),    bold: true),
-            totRow('Received', fmt(tx.total)),
-            totRow('Balance',  fmt(0.0)),
+            if (q == null) ...[
+              totRow('Received', fmt(tx.total)),
+              totRow('Balance',  fmt(0.0)),
+            ],
           ])),
         ]),
 
@@ -2612,7 +2693,9 @@ class ReceiptPrinter {
     required String currencySymbol,
     String storeTerms = '',
     String logoPath = '',
+    QuotationDetails? quotation,
   }) async {
+    final q = quotation;
     await preWarm();
     final r = _regular!;
     final b = _bold!;
@@ -2680,7 +2763,7 @@ class ReceiptPrinter {
           pw.Container(
             decoration: divB,
             padding: const pw.EdgeInsets.symmetric(vertical: 6),
-            child: pw.Center(child: tx_('Tax Invoice', f: b, s: fs + 1)),
+            child: pw.Center(child: tx_(q == null ? 'Tax Invoice' : 'Quotation', f: b, s: fs + 1)),
           ),
 
           // ── Company info (left) | Invoice details (right) ──────────────
@@ -2733,7 +2816,7 @@ class ReceiptPrinter {
                 padding: const pw.EdgeInsets.all(10),
                 child: pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
                   pw.RichText(text: pw.TextSpan(children: [
-                    pw.TextSpan(text: 'Invoice No.: ', style: pw.TextStyle(font: r, fontSize: fs - 1, color: PdfColors.grey700)),
+                    pw.TextSpan(text: q == null ? 'Invoice No.: ' : 'Quotation No.: ', style: pw.TextStyle(font: r, fontSize: fs - 1, color: PdfColors.grey700)),
                     pw.TextSpan(text: invoiceNo, style: pw.TextStyle(font: b, fontSize: fs - 1)),
                   ])),
                   pw.SizedBox(height: 4),
@@ -2741,6 +2824,13 @@ class ReceiptPrinter {
                     pw.TextSpan(text: 'Date: ', style: pw.TextStyle(font: r, fontSize: fs - 1, color: PdfColors.grey700)),
                     pw.TextSpan(text: dateStr, style: pw.TextStyle(font: b, fontSize: fs - 1)),
                   ])),
+                  if (q != null) ...[
+                    pw.SizedBox(height: 4),
+                    pw.RichText(text: pw.TextSpan(children: [
+                      pw.TextSpan(text: 'Valid till: ', style: pw.TextStyle(font: r, fontSize: fs - 1, color: PdfColors.grey700)),
+                      pw.TextSpan(text: _fmtDate(q.validTill), style: pw.TextStyle(font: b, fontSize: fs - 1)),
+                    ])),
+                  ],
                 ]),
               ),
             ])],
@@ -2754,16 +2844,24 @@ class ReceiptPrinter {
               pw.Padding(
                 padding: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 6),
                 child: pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
-                  tx_('Bill To:', f: b, s: fs - 0.5),
+                  tx_(q == null ? 'Bill To:' : 'Quotation To:', f: b, s: fs - 0.5),
                   pw.SizedBox(height: 3),
                   tx_(tx.customerName?.isNotEmpty == true ? tx.customerName! : 'Walk-In Customer', s: fs - 1),
                   if (tx.customerPhone != null && tx.customerPhone!.isNotEmpty) ...[
                     pw.SizedBox(height: 2),
                     tx_(tx.customerPhone!, s: fs - 1.5, c: PdfColors.grey700),
                   ],
+                  if (q != null && q.customerGstin.isNotEmpty) ...[
+                    pw.SizedBox(height: 2),
+                    tx_('GSTIN: ${q.customerGstin}', s: fs - 1.5, c: PdfColors.grey700),
+                  ],
+                  if (q != null && q.customerAddress.isNotEmpty) ...[
+                    pw.SizedBox(height: 2),
+                    tx_(q.customerAddress, s: fs - 1.5, c: PdfColors.grey700),
+                  ],
                 ]),
               ),
-              pw.Padding(
+              if (q == null) pw.Padding(
                 padding: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 6),
                 child: pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
                   tx_('Ship To:', f: b, s: fs - 0.5),
@@ -2865,7 +2963,7 @@ class ReceiptPrinter {
           ),
 
           // ── Received | Balance ─────────────────────────────────────────
-          pw.Container(
+          if (q == null) pw.Container(
             decoration: divB,
             padding: const pw.EdgeInsets.symmetric(horizontal: 10, vertical: 5),
             child: pw.Row(children: [
@@ -2882,7 +2980,7 @@ class ReceiptPrinter {
           ),
 
           // ── Payment Mode ───────────────────────────────────────────────
-          pw.Container(
+          if (q == null) pw.Container(
             decoration: divB,
             padding: const pw.EdgeInsets.symmetric(horizontal: 10, vertical: 5),
             child: pw.RichText(text: pw.TextSpan(children: [
@@ -2937,7 +3035,9 @@ class ReceiptPrinter {
     required String currencySymbol,
     String storeTerms = '',
     String logoPath = '',
+    QuotationDetails? quotation,
   }) async {
+    final q = quotation;
     await preWarm();
     final r = _regular!;
     final b = _bold!;
@@ -3014,7 +3114,7 @@ class ReceiptPrinter {
           pw.Container(
             decoration: divB,
             padding: const pw.EdgeInsets.symmetric(vertical: 6),
-            child: pw.Center(child: tx_('Tax Invoice', f: b, s: fs + 2)),
+            child: pw.Center(child: tx_(q == null ? 'Tax Invoice' : 'Quotation', f: b, s: fs + 2)),
           ),
 
           // ── Company info (left) | Invoice No. (mid) | Date (right) ────
@@ -3062,7 +3162,7 @@ class ReceiptPrinter {
               pw.Padding(
                 padding: const pw.EdgeInsets.all(8),
                 child: pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.center, children: [
-                  tx_('Invoice No.', f: b, s: fs - 1, a: pw.TextAlign.center),
+                  tx_(q == null ? 'Invoice No.' : 'Quotation No.', f: b, s: fs - 1, a: pw.TextAlign.center),
                   pw.SizedBox(height: 6),
                   tx_(invoiceNo, s: fs - 1, a: pw.TextAlign.center),
                 ]),
@@ -3073,6 +3173,12 @@ class ReceiptPrinter {
                   tx_('Date', f: b, s: fs - 1, a: pw.TextAlign.center),
                   pw.SizedBox(height: 6),
                   tx_(dateStr, s: fs - 1, a: pw.TextAlign.center),
+                  if (q != null) ...[
+                    pw.SizedBox(height: 8),
+                    tx_('Valid till', f: b, s: fs - 1, a: pw.TextAlign.center),
+                    pw.SizedBox(height: 6),
+                    tx_(_fmtDate(q.validTill), s: fs - 1, a: pw.TextAlign.center),
+                  ],
                 ]),
               ),
             ])],
@@ -3086,16 +3192,24 @@ class ReceiptPrinter {
               pw.Padding(
                 padding: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 6),
                 child: pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
-                  tx_('Bill To', f: b, s: fs - 0.5),
+                  tx_(q == null ? 'Bill To' : 'Quotation To', f: b, s: fs - 0.5),
                   pw.SizedBox(height: 3),
                   tx_(tx.customerName?.isNotEmpty == true ? tx.customerName! : 'Walk-In Customer', f: b, s: fs - 0.5),
                   if (tx.customerPhone != null && tx.customerPhone!.isNotEmpty) ...[
                     pw.SizedBox(height: 2),
                     tx_(tx.customerPhone!, s: fs - 1.5, c: PdfColors.grey700),
                   ],
+                  if (q != null && q.customerGstin.isNotEmpty) ...[
+                    pw.SizedBox(height: 2),
+                    tx_('GSTIN: ${q.customerGstin}', s: fs - 1.5, c: PdfColors.grey700),
+                  ],
+                  if (q != null && q.customerAddress.isNotEmpty) ...[
+                    pw.SizedBox(height: 2),
+                    tx_(q.customerAddress, s: fs - 1.5, c: PdfColors.grey700),
+                  ],
                 ]),
               ),
-              pw.Padding(
+              if (q == null) pw.Padding(
                 padding: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 6),
                 child: pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
                   tx_('Ship To', f: b, s: fs - 0.5),
@@ -3162,16 +3276,18 @@ class ReceiptPrinter {
               pw.Padding(
                 padding: const pw.EdgeInsets.all(8),
                 child: pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
-                  tx_('Invoice Amount in Words', f: b, s: fs - 0.5),
+                  tx_(q == null ? 'Invoice Amount in Words' : 'Amount in Words', f: b, s: fs - 0.5),
                   pw.SizedBox(height: 4),
                   tx_(_numberToWords(tx.total), s: fs - 1.5, c: PdfColors.grey700),
-                  pw.SizedBox(height: 8),
-                  tx_('Payment mode', f: b, s: fs - 0.5),
-                  pw.SizedBox(height: 3),
-                  tx_(tx.paymentMethod.isNotEmpty
-                      ? '${tx.paymentMethod[0].toUpperCase()}${tx.paymentMethod.substring(1)}'
-                      : '—',
-                      s: fs - 1, c: PdfColors.grey700),
+                  if (q == null) ...[
+                    pw.SizedBox(height: 8),
+                    tx_('Payment mode', f: b, s: fs - 0.5),
+                    pw.SizedBox(height: 3),
+                    tx_(tx.paymentMethod.isNotEmpty
+                        ? '${tx.paymentMethod[0].toUpperCase()}${tx.paymentMethod.substring(1)}'
+                        : '—',
+                        s: fs - 1, c: PdfColors.grey700),
+                  ],
                 ]),
               ),
               pw.Padding(
@@ -3186,9 +3302,11 @@ class ReceiptPrinter {
                     amtRow('$taxLabel ($taxRate%)', fmtAmt(tx.taxAmount)),
                   pw.Divider(thickness: 0.5, color: PdfColors.grey400),
                   amtRow('Total', fmtAmt(tx.total), bold: true),
-                  pw.Divider(thickness: 0.5, color: PdfColors.grey400),
-                  amtRow('Received', fmtAmt(tx.total)),
-                  amtRow('Balance', fmtAmt(0.0)),
+                  if (q == null) ...[
+                    pw.Divider(thickness: 0.5, color: PdfColors.grey400),
+                    amtRow('Received', fmtAmt(tx.total)),
+                    amtRow('Balance', fmtAmt(0.0)),
+                  ],
                 ]),
               ),
             ])],
@@ -3249,7 +3367,9 @@ class ReceiptPrinter {
     required String currencySymbol,
     String storeTerms = '',
     String logoPath = '',
+    QuotationDetails? quotation,
   }) async {
+    final q = quotation;
     await preWarm();
     final r = _regular!;
     final b = _bold!;
@@ -3347,7 +3467,7 @@ class ReceiptPrinter {
           ])),
           // INVOICE label + date
           pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.end, children: [
-            tx_('INVOICE', f: b, s: fs + 12, c: darkColor),
+            tx_(q == null ? 'INVOICE' : 'QUOTATION', f: b, s: fs + 12, c: darkColor),
             pw.SizedBox(height: 4),
             tx_('DATE. $dateStr', s: fs - 1, c: PdfColors.grey600),
           ]),
@@ -3365,21 +3485,31 @@ class ReceiptPrinter {
             pw.Padding(
               padding: const pw.EdgeInsets.all(8),
               child: pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
-                tx_('INVOICE TO', f: b, s: fs - 2, c: PdfColors.grey600),
+                tx_(q == null ? 'INVOICE TO' : 'QUOTATION TO', f: b, s: fs - 2, c: PdfColors.grey600),
                 pw.SizedBox(height: 4),
                 tx_(tx.customerName?.isNotEmpty == true ? tx.customerName! : 'Walk-In Customer',
                     f: b, s: fs + 0.5),
-                if (storeAddress.isNotEmpty) ...[
+                // A quotation carries the customer's own address; a bill
+                // shows the shop's here, as it always has.
+                if (q == null && storeAddress.isNotEmpty) ...[
                   pw.SizedBox(height: 2),
                   tx_(storeAddress, s: fs - 1.5, c: PdfColors.grey600),
+                ],
+                if (q != null && q.customerAddress.isNotEmpty) ...[
+                  pw.SizedBox(height: 2),
+                  tx_(q.customerAddress, s: fs - 1.5, c: PdfColors.grey600),
                 ],
                 if (tx.customerPhone?.isNotEmpty == true) ...[
                   pw.SizedBox(height: 2),
                   tx_(tx.customerPhone!, s: fs - 1.5, c: PdfColors.grey600),
                 ],
+                if (q != null && q.customerGstin.isNotEmpty) ...[
+                  pw.SizedBox(height: 2),
+                  tx_('GSTIN: ${q.customerGstin}', s: fs - 1.5, c: PdfColors.grey600),
+                ],
               ]),
             ),
-            pw.Padding(
+            if (q == null) pw.Padding(
               padding: const pw.EdgeInsets.all(8),
               child: pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
                 tx_('SHIP TO', f: b, s: fs - 2, c: PdfColors.grey600),
@@ -3404,8 +3534,11 @@ class ReceiptPrinter {
         // ── 3. DATE left | INVOICE NO right ───────────────────────────
         pw.Row(mainAxisAlignment: pw.MainAxisAlignment.spaceBetween, children: [
           tx_('DATE: $longDate', s: fs - 0.5, c: PdfColors.grey700),
+          if (q != null)
+            tx_('VALID TILL: ${q.validTill.day.toString().padLeft(2, '0')} ${monthNames[q.validTill.month - 1]} ${q.validTill.year}',
+                s: fs - 0.5, c: PdfColors.grey700),
           pw.RichText(text: pw.TextSpan(children: [
-            pw.TextSpan(text: 'INVOICE NO: ', style: pw.TextStyle(font: r, fontSize: fs - 0.5, color: PdfColors.grey700)),
+            pw.TextSpan(text: q == null ? 'INVOICE NO: ' : 'QUOTATION NO: ', style: pw.TextStyle(font: r, fontSize: fs - 0.5, color: PdfColors.grey700)),
             pw.TextSpan(text: invoiceNo, style: pw.TextStyle(font: b, fontSize: fs - 0.5)),
           ])),
         ]),
@@ -3461,7 +3594,7 @@ class ReceiptPrinter {
         // ── 5. TOTAL DUE (left) | Summary (right) ─────────────────────
         pw.Row(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
           pw.Expanded(child: pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
-            tx_('TOTAL DUE', f: b, s: fs - 0.5, c: PdfColors.grey600),
+            tx_(q == null ? 'TOTAL DUE' : 'TOTAL', f: b, s: fs - 0.5, c: PdfColors.grey600),
             pw.SizedBox(height: 3),
             tx_(fmtAmt(tx.total), f: b, s: fs + 7, c: darkColor),
           ])),
@@ -3489,7 +3622,7 @@ class ReceiptPrinter {
         // ── 6. Payment Info | Terms | For: StoreName ──────────────────
         pw.Row(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
           pw.Expanded(child: pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
-            tx_('Payment Info:', f: b, s: fs - 0.5),
+            tx_(q == null ? 'Payment Info:' : 'Contact:', f: b, s: fs - 0.5),
             pw.SizedBox(height: 4),
             if (storeName.isNotEmpty) tx_(storeName, s: fs - 1, c: PdfColors.grey700),
             if (storePhone.isNotEmpty) tx_(storePhone, s: fs - 1, c: PdfColors.grey700),

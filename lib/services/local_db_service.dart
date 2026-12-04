@@ -10,6 +10,7 @@ import '../models/dealer.dart';
 import '../models/product.dart';
 import '../models/product_variant.dart';
 import '../models/purchase.dart';
+import '../models/quotation.dart';
 import '../models/transaction_record.dart';
 
 class LocalDbService {
@@ -104,6 +105,22 @@ class LocalDbService {
       'deleted': 'INTEGER NOT NULL DEFAULT 0',
       'rev': 'INTEGER NOT NULL DEFAULT 0',
     },
+    'quotations': {
+      'number': "TEXT NOT NULL DEFAULT ''",
+      'status': "TEXT NOT NULL DEFAULT 'draft'",
+      'valid_till': "TEXT NOT NULL DEFAULT ''",
+      'from_details': "TEXT NOT NULL DEFAULT '{}'",
+      'to_details': "TEXT NOT NULL DEFAULT '{}'",
+      'list_title': "TEXT NOT NULL DEFAULT ''",
+      'items': "TEXT NOT NULL DEFAULT '[]'",
+      'gst_on': 'INTEGER NOT NULL DEFAULT 1',
+      'total': 'REAL NOT NULL DEFAULT 0',
+      'created_at': "TEXT NOT NULL DEFAULT ''",
+      'updated_at': "TEXT NOT NULL DEFAULT ''",
+      'synced': 'INTEGER NOT NULL DEFAULT 0',
+      'deleted': 'INTEGER NOT NULL DEFAULT 0',
+      'rev': 'INTEGER NOT NULL DEFAULT 0',
+    },
   };
 
   static Future<void> _healSchema(Database db) async {
@@ -117,6 +134,9 @@ class LocalDbService {
     } catch (_) {}
     try {
       await db.execute(_purchasesTableSql);
+    } catch (_) {}
+    try {
+      await db.execute(_quotationsTableSql);
     } catch (_) {}
     try {
       await db.execute(_recycleBinTableSql);
@@ -149,7 +169,7 @@ class LocalDbService {
   static Future<Database> _openVersioned(String dbPath, String userId) async {
     return openDatabase(
       join(dbPath, 'billcat_$userId.db'),
-      version: 23,
+      version: 24,
       // Hardening against "database is locked" (SQLITE_BUSY) when another
       // process briefly holds the file (leftover instance, antivirus scan):
       // WAL lets readers and writers coexist, and busy_timeout makes a write
@@ -381,6 +401,14 @@ class LocalDbService {
             );
           } catch (_) {}
         }
+        if (oldVersion < 24) {
+          // Quotations (Utilities → Quotation). A new table only: nothing
+          // existing is read or rewritten, and _healSchema re-creates it if
+          // this is ever swallowed.
+          try {
+            await db.execute(_quotationsTableSql);
+          } catch (_) {}
+        }
       },
       onCreate: (db, _) => _createTables(db),
     );
@@ -439,6 +467,30 @@ class LocalDbService {
       items TEXT NOT NULL DEFAULT '[]',
       created_at TEXT NOT NULL DEFAULT '',
       gst_report INTEGER NOT NULL DEFAULT 1,
+      synced INTEGER NOT NULL DEFAULT 0,
+      deleted INTEGER NOT NULL DEFAULT 0,
+      rev INTEGER NOT NULL DEFAULT 0
+    )
+  ''';
+
+  /// Quotations (Utilities → Quotation): one row per quotation with the
+  /// parties and lines as JSON, the shape purchases use, so it needs one
+  /// table and one sync block. No UNIQUE on number: two tills offline can
+  /// issue the same one, and a REPLACE would then erase the other quotation.
+  static const String _quotationsTableSql = '''
+    CREATE TABLE IF NOT EXISTS quotations (
+      id TEXT PRIMARY KEY,
+      number TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'draft',
+      valid_till TEXT NOT NULL DEFAULT '',
+      from_details TEXT NOT NULL DEFAULT '{}',
+      to_details TEXT NOT NULL DEFAULT '{}',
+      list_title TEXT NOT NULL DEFAULT '',
+      items TEXT NOT NULL DEFAULT '[]',
+      gst_on INTEGER NOT NULL DEFAULT 1,
+      total REAL NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL DEFAULT '',
       synced INTEGER NOT NULL DEFAULT 0,
       deleted INTEGER NOT NULL DEFAULT 0,
       rev INTEGER NOT NULL DEFAULT 0
@@ -536,6 +588,7 @@ class LocalDbService {
     await db.execute(_productVariantsTableSql);
     await db.execute(_purchasesTableSql);
     await db.execute(_recycleBinTableSql);
+    await db.execute(_quotationsTableSql);
   }
 
   // ── Invoice ID ───────────────────────────────────────────────────────────
@@ -775,6 +828,7 @@ class LocalDbService {
     'variant': 'product_variants',
     'category': 'categories',
     'purchase': 'purchases',
+    'quotation': 'quotations',
   };
 
   /// Copies [rows] into the bin before their table rows are deleted. Takes the
@@ -2330,6 +2384,203 @@ class LocalDbService {
 
   static Future<void> reconcilePurchasesWithCloud(Set<String> cloudIds) async {
     await reconcileTableWithCloud('purchases', cloudIds);
+  }
+
+  // ── Quotations ────────────────────────────────────────────────────────────
+  // Utilities → Quotation. Every write marks the row dirty (synced = 0,
+  // rev + 1) the moment it happens, as purchases do, and the push picks it
+  // up. Quotations are edited after they are first saved (drafts), so a
+  // save is an UPDATE that carries rev forward, never a REPLACE that resets
+  // it, and the cloud merge leaves rows with unpushed edits alone.
+
+  /// Saves [q]: an update of its row, or a new row the first time.
+  static Future<void> saveQuotation(Quotation q) async {
+    final database = await db;
+    final m = q.toMap();
+    await database.transaction((txn) async {
+      final changed = await txn.rawUpdate(
+        'UPDATE quotations SET number = ?, status = ?, valid_till = ?, '
+        'from_details = ?, to_details = ?, list_title = ?, items = ?, '
+        'gst_on = ?, total = ?, updated_at = ?, synced = 0, rev = rev + 1 '
+        'WHERE id = ?',
+        [
+          m['number'],
+          m['status'],
+          m['valid_till'],
+          m['from_details'],
+          m['to_details'],
+          m['list_title'],
+          m['items'],
+          m['gst_on'],
+          m['total'],
+          m['updated_at'],
+          q.id,
+        ],
+      );
+      if (changed == 0) {
+        await txn.insert('quotations', {
+          ...m,
+          'synced': 0,
+          'deleted': 0,
+          'rev': 0,
+        });
+      }
+    });
+  }
+
+  /// Moves quotation [id] to the history ('final') once it has gone out
+  /// (printed, saved as a PDF or shared). Only its status: a deletion made
+  /// meanwhile stands, as no row is written back, and nothing saved
+  /// meanwhile is overwritten. True when it moved.
+  static Future<bool> markQuotationIssued(String id) async {
+    final database = await db;
+    final changed = await database.rawUpdate(
+      'UPDATE quotations SET status = ?, updated_at = ?, synced = 0, '
+      'rev = rev + 1 WHERE id = ? AND deleted = 0',
+      [Quotation.issued, DateTime.now().toIso8601String(), id],
+    );
+    return changed > 0;
+  }
+
+  /// Every quotation not deleted, newest first.
+  static Future<List<Quotation>> getQuotations() async {
+    final database = await db;
+    final rows = await database.query(
+      'quotations',
+      where: 'deleted = 0',
+      orderBy: 'created_at DESC',
+    );
+    return rows.map(Quotation.fromMap).toList();
+  }
+
+  /// The number the next quotation takes, 'QT-2026-0001', counting this
+  /// year's numbers on every till (they sync), deleted ones included so a
+  /// number isn't handed out twice while its deletion is still pending, or
+  /// while the quotation sits in the Recycle Bin where it can be restored.
+  static Future<String> nextQuotationNumber([DateTime? on]) async {
+    final head = 'QT-${(on ?? DateTime.now()).year}-';
+    final database = await db;
+    final rows = await database.query(
+      'quotations',
+      columns: ['number'],
+      where: 'number LIKE ?',
+      whereArgs: ['$head%'],
+    );
+    final numbers = [for (final r in rows) (r['number'] as String?) ?? ''];
+    final binned = await database.query(
+      'recycle_bin',
+      columns: ['payload'],
+      where: 'kind = ?',
+      whereArgs: ['quotation'],
+    );
+    for (final b in binned) {
+      try {
+        final m = jsonDecode((b['payload'] ?? '').toString());
+        if (m is Map) numbers.add((m['number'] ?? '').toString());
+      } catch (_) {}
+    }
+    var highest = 0;
+    for (final number in numbers) {
+      if (!number.startsWith(head)) continue;
+      final seq = int.tryParse(number.substring(head.length));
+      if (seq != null && seq > highest) highest = seq;
+    }
+    return '$head${(highest + 1).toString().padLeft(4, '0')}';
+  }
+
+  /// Soft delete into the recycle bin; the tombstone tells the cloud.
+  static Future<void> softDeleteQuotation(String id) async {
+    final database = await db;
+    await database.transaction((txn) async {
+      await archiveByQuery(txn, 'quotation', 'quotations', 'id = ?', [id], (r) {
+        final number = (r['number'] ?? '').toString();
+        var to = '';
+        try {
+          final m = jsonDecode((r['to_details'] ?? '{}').toString());
+          if (m is Map) to = (m['name'] ?? '').toString();
+        } catch (_) {}
+        return [number, to].where((s) => s.isNotEmpty).join(' · ');
+      });
+      await txn.rawUpdate(
+        'UPDATE quotations SET deleted = 1, synced = 0, rev = rev + 1 '
+        'WHERE id = ?',
+        [id],
+      );
+    });
+  }
+
+  static Future<(List<Quotation>, Map<String, int>)>
+  getUnsyncedQuotationsWithRev() async {
+    final database = await db;
+    final rows = await database.query(
+      'quotations',
+      where: 'synced = 0 AND deleted = 0',
+      orderBy: 'created_at ASC',
+    );
+    return (
+      rows.map(Quotation.fromMap).toList(),
+      {for (final r in rows) r['id'] as String: (r['rev'] as int?) ?? 0},
+    );
+  }
+
+  static Future<List<String>> getPendingDeleteQuotationIds() async {
+    final database = await db;
+    final rows = await database.query(
+      'quotations',
+      columns: ['id'],
+      where: 'deleted = 1 AND synced = 0',
+    );
+    return rows.map((r) => r['id'] as String).toList();
+  }
+
+  // Call after confirming Supabase deletion — hard-removes the local row.
+  static Future<void> purgeDeletedQuotation(String id) async {
+    final database = await db;
+    await database.delete(
+      'quotations',
+      where: 'id = ? AND deleted = 1',
+      whereArgs: [id],
+    );
+  }
+
+  /// Merge cloud rows in. As [insertTransactionsSynced]: neither a row
+  /// deleted here nor one edited here is overwritten while that change is
+  /// still waiting to be pushed — the cloud's copy is the older one.
+  static Future<void> insertQuotationsSynced(List<Quotation> quotations) async {
+    final database = await db;
+    await database.transaction((txn) async {
+      final pendingDeletes = {
+        for (final r in await txn.query(
+          'quotations',
+          columns: ['id'],
+          where: 'deleted = 1',
+        ))
+          r['id'] as String,
+      };
+      final pendingEdits = {
+        for (final r in await txn.query(
+          'quotations',
+          columns: ['id'],
+          where: 'synced = 0 AND deleted = 0',
+        ))
+          r['id'] as String,
+      };
+      final batch = txn.batch();
+      for (final q in quotations) {
+        if (pendingDeletes.contains(q.id) || pendingEdits.contains(q.id)) {
+          continue;
+        }
+        final map = q.toMap();
+        map['synced'] = 1;
+        map['deleted'] = 0;
+        batch.insert(
+          'quotations',
+          map,
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+      await batch.commit(noResult: true);
+    });
   }
 
   // Removes synced transactions that no longer exist in Supabase (cloud is source of truth for deletes)

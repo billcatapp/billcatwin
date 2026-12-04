@@ -23,6 +23,7 @@ import '../../models/product_variant.dart';
 import '../../models/transaction_record.dart';
 import '../../providers/cart_provider.dart';
 import '../../services/connectivity_service.dart';
+import '../../services/full_screen_service.dart';
 import '../../services/label_printer.dart';
 import '../../services/local_db_service.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
@@ -38,6 +39,7 @@ import '../../services/thermal_printer.dart';
 import '../../services/whatsapp_service.dart' as _wa;
 import '../auth/login_screen.dart';
 import '../auth/reset_password_screen.dart';
+import '../quotation/quotation_page.dart';
 
 /// Sentinel for the picker's "None" row — an empty value cannot be a
 /// PopupMenuItem value and still be distinguishable from no selection.
@@ -191,6 +193,51 @@ const List<_Currency> _currencies = [
   (flag: '🇫🇯', code: 'FJD', name: 'Fijian Dollar', symbol: 'FJ\$'),
   (flag: '🇵🇬', code: 'PGK', name: 'Papua New Guinea Kina', symbol: 'K'),
 ];
+
+// ── GST numbers ──────────────────────────────────────────────────────────────
+
+/// What's wrong with [gstin] as a GST number, in a few words for under its
+/// box, or null when it is a valid one — or empty, since it is optional.
+///
+/// A GSTIN is 15 letters and numbers: the 2-digit state code, the PAN
+/// (5 letters, 4 digits, a letter), then three more, the last a check
+/// character worked out from the other 14, so a mistyped character always
+/// shows. Spaces and small letters are allowed for. When [state] is the
+/// name of a state, the GSTIN must be from that state.
+String? gstinProblem(String gstin, {String state = ''}) {
+  final g = gstin.replaceAll(RegExp(r'\s'), '').toUpperCase();
+  if (g.isEmpty) return null;
+  if (!RegExp(r'^[0-9A-Z]+$').hasMatch(g)) {
+    return 'A GSTIN has only letters and numbers';
+  }
+  if (g.length != 15) {
+    return 'A GSTIN has 15 characters — this has ${g.length}';
+  }
+  const states = _BillingScreenState._gstStates;
+  final code = g.substring(0, 2);
+  if (!states.containsKey(code)) return '$code is not a GST state code';
+  if (!RegExp(r'^[A-Z]{5}[0-9]{4}[A-Z]$').hasMatch(g.substring(2, 12))) {
+    return 'Characters 3–12 must be a PAN, like ABCDE1234F';
+  }
+  // The check character (Luhn mod 36): each character's value, every
+  // second one doubled, adds its two base-36 digits to the sum.
+  const chars = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+  var sum = 0;
+  for (var i = 0; i < 14; i++) {
+    final p = chars.indexOf(g[i]) * (i.isOdd ? 2 : 1);
+    sum += p ~/ 36 + p % 36;
+  }
+  if (g[14] != chars[(36 - sum % 36) % 36]) {
+    return 'Not a valid GSTIN — check for a typing mistake';
+  }
+  final st = state.trim().toLowerCase();
+  for (final s in states.entries) {
+    if (s.value.toLowerCase() == st && s.key != code) {
+      return 'This GSTIN is from ${states[code]} ($code), not ${s.value}';
+    }
+  }
+  return null;
+}
 
 class BillingScreen extends StatefulWidget {
   const BillingScreen({super.key});
@@ -348,6 +395,9 @@ class _BillingScreenState extends State<BillingScreen> {
 
   /// Bulk Add's unsaved entry, reopened as it was left.
   _BulkAddDraft? _bulkDraft;
+
+  /// The quotation on Utilities → Quotation, kept while other tabs are used.
+  final QuotationEditor _quotation = QuotationEditor();
 
   // Dashboard state (real data)
   double _dashSales = 0;
@@ -1153,6 +1203,8 @@ class _BillingScreenState extends State<BillingScreen> {
             _gridCursor = null;
             _categoryCursor = null;
           });
+          // Used here, so it doesn't switch full screen as well.
+          FullScreenService.instance.claimEscape(event);
           return true;
         }
         // Left/right belong to the search caret until the grid cursor is
@@ -1851,6 +1903,7 @@ class _BillingScreenState extends State<BillingScreen> {
       f.dispose();
     }
     _dealerFocusNodes.clear();
+    _quotation.dispose();
     HardwareKeyboard.instance.removeHandler(_handleGlobalKey);
     _printSafetyTimer?.cancel();
     _scanDebounce?.cancel();
@@ -2247,40 +2300,9 @@ class _BillingScreenState extends State<BillingScreen> {
             ),
             const SizedBox(width: 8),
           ],
-          // Bulk Add + Print Barcodes (Inventory tab) or Printer (other tabs)
+          // Print Barcodes (Inventory tab) or Printer (other tabs). Adding
+          // products is the Add Product card, which opens the bulk table.
           if (_selectedTab == 2) ...[
-            GestureDetector(
-              onTap: _showBulkAddProductDialog,
-              child: Container(
-                height: 36,
-                padding: const EdgeInsets.symmetric(horizontal: 14),
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: AppColors.border),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const Icon(
-                      Icons.playlist_add_rounded,
-                      color: AppColors.primary,
-                      size: 17,
-                    ),
-                    const SizedBox(width: 7),
-                    Text(
-                      'Bulk Add',
-                      style: GoogleFonts.inter(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                        color: AppColors.primary,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            const SizedBox(width: 8),
             GestureDetector(
               onTap: () {
                 _bulkPrintQtys = {
@@ -2332,6 +2354,16 @@ class _BillingScreenState extends State<BillingScreen> {
             const SizedBox(width: 8),
             _topBarIconBtn(Icons.print_outlined, 'Printer', _showPrinterDialog),
           ],
+          const SizedBox(width: 8),
+          // Full screen: no Windows title bar or taskbar (Esc does the same).
+          ValueListenableBuilder<bool>(
+            valueListenable: FullScreenService.instance.isFullScreen,
+            builder: (context, full, _) => _topBarIconBtn(
+              full ? Icons.fullscreen_exit_rounded : Icons.fullscreen_rounded,
+              full ? 'Exit full screen (Esc)' : 'Full screen (Esc)',
+              FullScreenService.instance.toggle,
+            ),
+          ),
           const SizedBox(width: 8),
           _topBarIconBtn(Icons.settings_outlined, 'Settings', _openSettings),
           const SizedBox(width: 16),
@@ -2436,7 +2468,7 @@ class _BillingScreenState extends State<BillingScreen> {
       },
       // No Dealers entry here: the dealer report is under Reports, and new
       // dealers are added from the product form's dealer dropdown.
-      itemBuilder: (_) => ['Delivery', 'GST']
+      itemBuilder: (_) => ['Delivery', 'GST', 'Quotation']
           .map(
             (v) => PopupMenuItem<String>(
               value: v,
@@ -2448,6 +2480,7 @@ class _BillingScreenState extends State<BillingScreen> {
                       'Delivery' => Icons.local_shipping_outlined,
                       'Dealers' => Icons.storefront_outlined,
                       'GST' => Icons.receipt_long_outlined,
+                      'Quotation' => Icons.request_quote_outlined,
                       _ => Icons.build_outlined,
                     },
                     size: 16,
@@ -5018,22 +5051,47 @@ class _BillingScreenState extends State<BillingScreen> {
       ),
       child: Row(
         children: [
-          _shortcutsButton(),
-          const SizedBox(width: 4),
-          _bottomBarBtn(
-            Icons.inventory_2_outlined,
-            'INVENTORY',
-            onPressed: () => setState(() => _selectedTab = 2),
-          ),
-          const SizedBox(width: 4),
-          // The newest bills, opening just above the button.
-          Builder(
-            builder: (btnCtx) => _bottomBarBtn(
-              Icons.receipt_outlined,
-              'LAST RECEIPT',
-              onPressed: () => _showLastInvoices(btnCtx),
+          // On the Quotation page the left side is its drafts and history.
+          if (_selectedTab == 4 && _utilitiesView == 'Quotation') ...[
+            _bottomBarBtn(
+              Icons.edit_note_rounded,
+              'DRAFTED QUOTATION',
+              onPressed: () => showQuotationList(
+                context,
+                editor: _quotation,
+                drafts: true,
+                toast: _showToast,
+              ),
             ),
-          ),
+            const SizedBox(width: 4),
+            _bottomBarBtn(
+              Icons.history_rounded,
+              'QUOTATION HISTORY',
+              onPressed: () => showQuotationList(
+                context,
+                editor: _quotation,
+                drafts: false,
+                toast: _showToast,
+              ),
+            ),
+          ] else ...[
+            _shortcutsButton(),
+            const SizedBox(width: 4),
+            _bottomBarBtn(
+              Icons.inventory_2_outlined,
+              'INVENTORY',
+              onPressed: () => setState(() => _selectedTab = 2),
+            ),
+            const SizedBox(width: 4),
+            // The newest bills, opening just above the button.
+            Builder(
+              builder: (btnCtx) => _bottomBarBtn(
+                Icons.receipt_outlined,
+                'LAST RECEIPT',
+                onPressed: () => _showLastInvoices(btnCtx),
+              ),
+            ),
+          ],
           const Spacer(),
           // The bill's invoice number, beside the salesperson: a saved bill
           // pushed to the cart shows its own; otherwise the number this bill
@@ -6099,6 +6157,20 @@ class _BillingScreenState extends State<BillingScreen> {
     }
   }
 
+  /// What's wrong with Settings' GST number when it, or the State it must
+  /// be from, was changed on this visit; null when it checks out. A number
+  /// saved before these checks isn't held against Back, and a new State
+  /// only counts against a number that is otherwise valid.
+  String? _changedGstinProblem() {
+    final gstinChanged = _editStoreGstin.trim() != _storeGstin;
+    final stateChanged = _editStoreState.trim() != _storeState;
+    if (!gstinChanged &&
+        (!stateChanged || gstinProblem(_editStoreGstin) != null)) {
+      return null;
+    }
+    return gstinProblem(_editStoreGstin, state: _editStoreState);
+  }
+
   void _saveSettings() {
     setState(() {
       _storeName = _editStoreName.trim().isEmpty
@@ -6107,7 +6179,11 @@ class _BillingScreenState extends State<BillingScreen> {
       _storeAddress = _editStoreAddress.trim();
       _storePhone = _editStorePhone.trim();
       _storeEmail = _editStoreEmail.trim();
-      _storeGstin = _editStoreGstin.trim();
+      // A valid GST number is kept in capitals without spaces, as the GST
+      // portal writes it; anything else as typed.
+      _storeGstin = gstinProblem(_editStoreGstin) == null
+          ? _editStoreGstin.replaceAll(RegExp(r'\s'), '').toUpperCase()
+          : _editStoreGstin.trim();
       _storeState = _editStoreState.trim();
       _receiptFooter = _editReceiptFooter.trim();
       _taxLabel = _editTaxLabel.trim().isEmpty ? 'GST' : _editTaxLabel.trim();
@@ -6269,6 +6345,20 @@ class _BillingScreenState extends State<BillingScreen> {
                     borderRadius: BorderRadius.circular(6),
                     hoverColor: const Color(0xFFE6E6E6),
                     onTap: () {
+                      // A GST number changed into one that doesn't check
+                      // out stays here to be put right, or cleared, rather
+                      // than going onto every bill.
+                      final gstin = _changedGstinProblem();
+                      if (gstin != null) {
+                        if (_settingsPage != 'Printer') {
+                          setState(() => _settingsPage = 'Profile');
+                        }
+                        _showToast(
+                          'GST number: $gstin. Fix or clear it to go back.',
+                          isError: true,
+                        );
+                        return;
+                      }
                       _saveAccountInfoIfChanged();
                       _saveSettings();
                     },
@@ -7397,6 +7487,7 @@ class _BillingScreenState extends State<BillingScreen> {
       'variant': 'Variant',
       'category': 'Category',
       'purchase': 'Purchase',
+      'quotation': 'Quotation',
     };
     await showDialog<void>(
       context: context,
@@ -8302,10 +8393,12 @@ class _BillingScreenState extends State<BillingScreen> {
                     keyboardType: TextInputType.emailAddress,
                   ),
                   _settingsDivider(),
-                  _settingsTextField(
-                    'GSTIN',
-                    _editStoreGstin,
-                    (v) => setState(() => _editStoreGstin = v),
+                  _gstinTile(
+                    _settingsTextField(
+                      'GSTIN',
+                      _editStoreGstin,
+                      (v) => setState(() => _editStoreGstin = v),
+                    ),
                   ),
                   _settingsDivider(),
                   _settingsTextField(
@@ -11456,6 +11549,14 @@ class _BillingScreenState extends State<BillingScreen> {
         .trim()
         .toLowerCase();
     if (email.isEmpty) return;
+    // This saves Settings as Back does, so the same rule: a GST number
+    // changed into one that doesn't check out is put right first.
+    final gstin = _changedGstinProblem();
+    if (gstin != null) {
+      setState(() => _settingsPage = 'Profile');
+      _showToast('GST number: $gstin. Fix or clear it first.', isError: true);
+      return;
+    }
     final go = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -12052,12 +12153,14 @@ class _BillingScreenState extends State<BillingScreen> {
             hint: 'Select state',
             icon: Icons.map_outlined,
           ),
-          _settingsTextField(
-            'GST number',
-            _editStoreGstin,
-            (v) => _editStoreGstin = v,
-            hint: 'GSTIN',
-            icon: Icons.receipt_long_outlined,
+          _gstinTile(
+            _settingsTextField(
+              'GST number',
+              _editStoreGstin,
+              (v) => setState(() => _editStoreGstin = v),
+              hint: 'GSTIN',
+              icon: Icons.receipt_long_outlined,
+            ),
           ),
         ]),
       ],
@@ -12158,6 +12261,41 @@ class _BillingScreenState extends State<BillingScreen> {
           ),
         );
       },
+    );
+  }
+
+  /// A GST number tile: [field] with what's wrong with the number typed in
+  /// red under its box ([gstinProblem]), until it is valid or cleared.
+  Widget _gstinTile(Widget field) {
+    final problem = gstinProblem(_editStoreGstin, state: _editStoreState);
+    // Always this Column, so the box and its cursor survive the message
+    // coming and going.
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        field,
+        if (problem != null)
+          LayoutBuilder(
+            builder: (context, c) => Align(
+              alignment: Alignment.centerRight,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(0, 0, 18, 12),
+                child: SizedBox(
+                  // As wide as the box above it ([_settingsTextField]).
+                  width: (c.maxWidth * 0.5).clamp(200.0, 380.0),
+                  child: Text(
+                    problem,
+                    style: GoogleFonts.inter(
+                      fontSize: 12.5,
+                      color: AppColors.error,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
     );
   }
 
@@ -18813,7 +18951,8 @@ class _BillingScreenState extends State<BillingScreen> {
 
   Widget _addProductCard() {
     return GestureDetector(
-      onTap: _showAddProductDialog,
+      // The bulk table, which adds one product or many.
+      onTap: _showBulkAddProductDialog,
       child: Container(
         decoration: BoxDecoration(
           color: Colors.white,
@@ -23738,6 +23877,18 @@ class _BillingScreenState extends State<BillingScreen> {
       return rate <= 0 ? -1.0 : rate; // 0% is tax-free; else its own rate
     }
 
+    /// A row's tags as the product stores them, the same as the single Add
+    /// Product dialog: a comma separates tags, each is trimmed, blanks and
+    /// exact repeats are dropped, and the rest are joined with ', '.
+    String tagsOf(_BulkProductRow r) {
+      final tags = <String>[];
+      for (final t in r.tagsCtrl.text.split(',')) {
+        final tag = t.trim();
+        if (tag.isNotEmpty && !tags.contains(tag)) tags.add(tag);
+      }
+      return tags.join(', ');
+    }
+
     // Column widths shared by the header strip and every row so the two stay
     // aligned. Name / variant / SKU / category divide up whatever is left.
     const wNum = 38.0;
@@ -24083,6 +24234,8 @@ class _BillingScreenState extends State<BillingScreen> {
             row.variantOf = src.variantOf ?? src.id;
             row.nameCtrl.text = src.nameCtrl.text;
             row.hsnCtrl.text = src.hsnCtrl.text;
+            // Tags are the product's, shared by all its variants.
+            row.tagsCtrl.text = src.tagsCtrl.text;
             // A variant starts on the product's prices: a size or colour is
             // usually sold and bought at the same rate, so the cashier types
             // them once. Editing either cell on the variant sets it apart and
@@ -24236,6 +24389,7 @@ class _BillingScreenState extends State<BillingScreen> {
                   stock: hasVariants
                       ? stocks.reduce((a, b) => a + b)
                       : stocks.first,
+                  description: tagsOf(head),
                   dealerName: dealerCtrl.text.trim(),
                   purchaseDate: purchaseDate != null
                       ? _isoDate(purchaseDate!)
@@ -24739,7 +24893,7 @@ class _BillingScreenState extends State<BillingScreen> {
                             'e.g. 8517',
                             numeric: true,
                             focusNode: r.hsnFocus,
-                            onEnter: () => r.priceFocus.requestFocus(),
+                            onEnter: () => r.tagsFocus.requestFocus(),
                             // Same rule as the single product dialogs: up to
                             // 8 digits, and blank is allowed.
                             formatters: [
@@ -24751,6 +24905,29 @@ class _BillingScreenState extends State<BillingScreen> {
                           ),
                         ),
                         Expanded(flex: 2, child: categoryCell(i)),
+                        Expanded(
+                          flex: 2,
+                          child: cellField(
+                            r.tagsCtrl,
+                            'e.g. new, sale',
+                            muted: groupChild,
+                            focusNode: r.tagsFocus,
+                            onEnter: () => r.priceFocus.requestFocus(),
+                            onChanged: (_) {
+                              // Tags belong to the product, so every row of
+                              // its group shows the same ones, whichever row
+                              // they were typed in.
+                              final head = r.variantOf ?? r.id;
+                              for (final o in rows) {
+                                if (!identical(o, r) &&
+                                    (o.variantOf ?? o.id) == head) {
+                                  o.tagsCtrl.text = r.tagsCtrl.text;
+                                }
+                              }
+                              recount();
+                            },
+                          ),
+                        ),
                         SizedBox(
                           width: wPrice,
                           child: cellField(
@@ -24927,6 +25104,7 @@ class _BillingScreenState extends State<BillingScreen> {
                   r.variantFocus.hasFocus ||
                   r.skuFocus.hasFocus ||
                   r.hsnFocus.hasFocus ||
+                  r.tagsFocus.hasFocus ||
                   r.priceFocus.hasFocus ||
                   r.stockFocus.hasFocus ||
                   r.buyingFocus.hasFocus) {
@@ -24956,6 +25134,7 @@ class _BillingScreenState extends State<BillingScreen> {
             r.variantFocus,
             r.skuFocus,
             r.hsnFocus,
+            r.tagsFocus,
             r.priceFocus,
             r.gstFocus,
             r.stockFocus,
@@ -24993,6 +25172,7 @@ class _BillingScreenState extends State<BillingScreen> {
             r.variantCtrl,
             r.skuCtrl,
             r.hsnCtrl,
+            r.tagsCtrl,
             r.priceCtrl,
             null,
             r.stockCtrl,
@@ -25137,7 +25317,9 @@ class _BillingScreenState extends State<BillingScreen> {
                 maxHeight: MediaQuery.of(ctx).size.height * 0.85,
               ),
               child: SizedBox(
-                width: screenWidth * 0.94 < 1180 ? screenWidth * 0.94 : 1180,
+                // 1310 makes room for the TAGS column without narrowing the
+                // others on a screen wide enough to show it all.
+                width: screenWidth * 0.94 < 1310 ? screenWidth * 0.94 : 1310,
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -25414,6 +25596,10 @@ class _BillingScreenState extends State<BillingScreen> {
                                     Expanded(
                                       flex: 2,
                                       child: colLabel('CATEGORY'),
+                                    ),
+                                    Expanded(
+                                      flex: 2,
+                                      child: colLabel('TAGS'),
                                     ),
                                     SizedBox(
                                       width: wPrice,
@@ -28203,6 +28389,34 @@ class _BillingScreenState extends State<BillingScreen> {
   // ── Utilities View ────────────────────────────────────────────────────────────
 
   Widget _buildUtilitiesView() {
+    // Quotation lays out its own page, edge to edge with its totals bar at
+    // the foot, so it skips the shared title and padding.
+    if (_utilitiesView == 'Quotation') {
+      return QuotationPage(
+        editor: _quotation,
+        shop: QuotationShop(
+          name: _storeName,
+          phone: _storePhone,
+          gstin: _storeGstin,
+          address: _storeAddress,
+          email: _storeEmail,
+          logoPath: _logoPath,
+          terms: _storeTerms,
+          taxLabel: _taxLabel,
+          taxRate: double.tryParse(_taxRateDisplay) ?? 0,
+          currencyCode: _currencyCode,
+          currencySymbol: _currencySymbol,
+          money: _fmt,
+          state: _storeState,
+          footer: _receiptFooter,
+          dialCode: _dialCode,
+        ),
+        products: _products,
+        variantsByProduct: _variantsByProduct,
+        gstinProblem: gstinProblem,
+        toast: _showToast,
+      );
+    }
     return Padding(
       padding: const EdgeInsets.all(24),
       child: Column(
@@ -32191,8 +32405,9 @@ class _BillingScreenState extends State<BillingScreen> {
                     ),
                     const SizedBox(width: 12),
                     // Loads this bill into the cart to be edited; Close Bill
-                    // then saves over it. Not offered on a return/exchange.
-                    if (!t.isReturn) ...[
+                    // then saves over it. Not offered on a return/exchange,
+                    // nor anywhere in Reports (tab 3): it's a till action.
+                    if (!t.isReturn && _selectedTab != 3) ...[
                       Expanded(
                         child: OutlinedButton.icon(
                           onPressed: () {
@@ -38154,6 +38369,7 @@ class _BulkProductRow {
   final nameFocus = FocusNode();
   final skuFocus = FocusNode();
   final hsnFocus = FocusNode();
+  final tagsFocus = FocusNode();
   final priceFocus = FocusNode();
   /// The tax toggle is a cell of the grid like any other, so it takes its
   /// turn in the arrow-key walk. Nothing is typed into it, so it has no
@@ -38163,6 +38379,10 @@ class _BulkProductRow {
   final buyingFocus = FocusNode();
   final skuCtrl = TextEditingController();
   final hsnCtrl = TextEditingController();
+
+  /// The product's tags, typed comma-separated ("new, sale"). Saved the way
+  /// the single Add Product dialog saves its tags: as the description.
+  final tagsCtrl = TextEditingController();
   final priceCtrl = TextEditingController();
   final stockCtrl = TextEditingController();
   final buyingCtrl = TextEditingController();
@@ -38202,6 +38422,7 @@ class _BulkProductRow {
       nameCtrl.text.trim().isEmpty &&
       variantCtrl.text.trim().isEmpty &&
       hsnCtrl.text.trim().isEmpty &&
+      tagsCtrl.text.trim().isEmpty &&
       priceCtrl.text.trim().isEmpty &&
       stockCtrl.text.trim().isEmpty &&
       buyingCtrl.text.trim().isEmpty;

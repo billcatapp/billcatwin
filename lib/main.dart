@@ -8,10 +8,12 @@ import 'package:provider/provider.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'providers/cart_provider.dart';
+import 'screens/auth/complete_profile_screen.dart';
 import 'screens/auth/login_screen.dart';
 import 'screens/auth/reset_password_screen.dart';
 import 'screens/billing/billing_screen.dart';
 import 'services/connectivity_service.dart';
+import 'services/full_screen_service.dart';
 import 'services/local_db_service.dart';
 
 const _supabaseUrl = 'https://xawpxbhglzhaibmcpwho.supabase.co';
@@ -19,6 +21,11 @@ const _supabaseAnonKey =
     'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Inhhd3B4YmhnbHpoYWlibWNwd2hvIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzcxMTA4MTMsImV4cCI6MjA5MjY4NjgxM30.rin8K6vTWF_L-gCJKw1dyf0Vm2RoDvxcMSKSnClWy9E';
 
 final _navigatorKey = GlobalKey<NavigatorState>();
+
+/// The signed-in account opened business Setup but never finished it
+/// (BillCat was closed part-way through): it opens on Setup again rather
+/// than Billing, so the shop's profile isn't left empty. Read at launch.
+bool _setupPending = false;
 
 /// Windows single-instance guard. Two BillCat processes sharing one SQLite
 /// file is the classic cause of "database is locked" failures when closing a
@@ -80,6 +87,10 @@ void main() {
       exit(0);
     }
 
+    // Straight to full screen when BillCat was left that way on this PC,
+    // before its window first shows.
+    await FullScreenService.instance.init();
+
     if (Platform.isWindows || Platform.isLinux) {
       sqfliteFfiInit();
       databaseFactory = databaseFactoryFfi;
@@ -97,6 +108,10 @@ void main() {
     final currentUser = Supabase.instance.client.auth.currentUser;
     if (currentUser != null) {
       await LocalDbService.initForUser(currentUser.id);
+      try {
+        _setupPending =
+            (await LocalDbService.getSettings())['setup_pending'] == '1';
+      } catch (_) {}
     }
     await ConnectivityService.instance.init();
     if (currentUser != null) {
@@ -110,7 +125,15 @@ void main() {
           .then((_) => _renumberLegacyInvoices())
           .then((_) => ConnectivityService.instance.syncNow());
     }
-    runApp(const BillCatApp());
+    runApp(
+      // Esc that nothing in BillCat used switches full screen.
+      Focus(
+        canRequestFocus: false,
+        skipTraversal: true,
+        onKeyEvent: FullScreenService.instance.onUnusedKey,
+        child: const BillCatApp(),
+      ),
+    );
   }, (error, _) {
     // Supabase fires AuthRetryableFetchException in background when offline;
     // catching here prevents it from killing the Windows process.
@@ -246,7 +269,9 @@ class _BillCatAppState extends State<BillCatApp> {
           );
         },
         home: Supabase.instance.client.auth.currentUser != null
-            ? const BillingScreen()
+            ? (_setupPending
+                  ? const CompleteProfileScreen()
+                  : const BillingScreen())
             : const LoginScreen(),
       ),
     );
