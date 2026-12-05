@@ -1793,8 +1793,18 @@ String _waNumber(String phone, String dialCode) {
 bool _barcodeMatches(String stored, String scanned) {
   if (stored.isEmpty) return false;
   if (stored == scanned) return true;
-  if (scanned.length == 13 && scanned.startsWith(stored)) return true;
-  if (scanned.length == 12 && '0$scanned'.startsWith(stored)) return true;
+  // Only a 12-digit code is printed as EAN-13, and the scanner adds back
+  // exactly its check digit; a short code must not take every scan that
+  // begins with it.
+  if (!RegExp(r'^\d{12}$').hasMatch(stored)) return false;
+  var sum = 0;
+  for (var i = 0; i < 12; i++) {
+    final d = stored.codeUnitAt(i) - 0x30;
+    sum += i.isEven ? d : d * 3;
+  }
+  final ean = '$stored${(10 - sum % 10) % 10}';
+  if (scanned == ean) return true;
+  if (scanned.length == 12 && '0$scanned' == ean) return true;
   return false;
 }
 

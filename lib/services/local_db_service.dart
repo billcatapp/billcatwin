@@ -1429,21 +1429,64 @@ class LocalDbService {
     );
   }
 
+  /// Settings key of the last barcode number this PC handed out.
+  static const _barcodeMarkKey = 'barcode_last_no';
+
+  /// BillCat's own barcode numbers: 12 digits starting 200 (EAN-13 once the
+  /// label printer adds its check digit).
+  static const _ownBarcode =
+      "length(barcode_no) = 12 AND barcode_no GLOB "
+      "'200[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'";
+
   static Future<String> getNextBarcodeNo() async {
     final database = await db;
-    // Consider both products and variants so numbers never collide
+    // Consider both products and variants so numbers never collide. Only
+    // BillCat's own numbers count: a pack barcode typed in (8901030740284)
+    // used to become the highest, so new products got 8901030740285 and on,
+    // which are other real products' barcodes.
     final rows = await database.rawQuery(
       "SELECT MAX(CAST(barcode_no AS INTEGER)) as m FROM ("
-      "SELECT barcode_no FROM products WHERE barcode_no != '' "
-      "UNION ALL SELECT barcode_no FROM product_variants WHERE barcode_no != '')",
+      "SELECT barcode_no FROM products WHERE $_ownBarcode "
+      "UNION ALL SELECT barcode_no FROM product_variants WHERE $_ownBarcode)",
     );
     final maxVal = rows.first['m'];
     // EAN-13: 12-digit input (200 prefix + 9-digit sequence), library adds check digit
-    final next = (maxVal == null ? 200000000000 : (maxVal as int)) + 1;
-    return next.toString().padLeft(12, '0');
+    var last = maxVal == null ? 200000000000 : (maxVal as int);
+    // Never a number handed out before, even to a product since deleted and
+    // gone, so its old label can't scan as a new product.
+    final mark = await database.query(
+      'settings',
+      columns: ['value'],
+      where: 'key = ?',
+      whereArgs: [_barcodeMarkKey],
+    );
+    final marked = mark.isEmpty
+        ? null
+        : int.tryParse((mark.first['value'] ?? '').toString());
+    if (marked != null && marked > last) last = marked;
+    final next = (last + 1).toString().padLeft(12, '0');
+    await database.insert('settings', {
+      'key': _barcodeMarkKey,
+      'value': next,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+    return next;
   }
 
-  static Future<void> assignMissingBarcodeNos() async {
+  /// Numbers are handed out one run at a time: two overlapping runs (a sync
+  /// finishing while a bill closes, say) read the same highest number and
+  /// gave it to two products, so both labels scanned as one of them.
+  static Future<void> _numbering = Future.value();
+
+  static Future<void> _oneAtATime(Future<void> Function() run) {
+    final next = _numbering.then((_) => run());
+    _numbering = next.catchError((_) {});
+    return next;
+  }
+
+  static Future<void> assignMissingBarcodeNos() =>
+      _oneAtATime(_assignMissingBarcodeNos);
+
+  static Future<void> _assignMissingBarcodeNos() async {
     final database = await db;
     // Only assign to products with a truly empty barcode_no — never overwrite
     // existing. synced = 0 so the assigned number reaches other devices
@@ -1463,7 +1506,10 @@ class LocalDbService {
     }
   }
 
-  static Future<void> assignMissingVariantBarcodeNos() async {
+  static Future<void> assignMissingVariantBarcodeNos() =>
+      _oneAtATime(_assignMissingVariantBarcodeNos);
+
+  static Future<void> _assignMissingVariantBarcodeNos() async {
     final database = await db;
     final rows = await database.query(
       'product_variants',

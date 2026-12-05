@@ -1421,6 +1421,10 @@ class _BillingScreenState extends State<BillingScreen> {
     final query = code.trim();
     final cart = context.read<CartProvider>();
 
+    if (_codeOnSeveralProducts(query)) {
+      _afterScanAdd(query);
+      return;
+    }
     final variantMatch = _matchVariantByCode(query);
     if (variantMatch != null) {
       cart.addVariant(variantMatch.$1, variantMatch.$2);
@@ -1485,15 +1489,61 @@ class _BillingScreenState extends State<BillingScreen> {
   bool _barcodeMatches(String stored, String scanned) {
     if (stored.isEmpty) return false;
     if (stored == scanned) return true;
+    // Only a 12-digit code is printed as EAN-13, and the scanner adds back
+    // exactly its check digit. Any other "starts with" let a short code
+    // (8901030, typed in part) take every scan beginning with it.
+    final check = _ean13CheckDigit(stored);
+    if (check == null) return false;
     // Scanner sends full 13-digit EAN-13 (stored is the 12-digit input)
-    if (scanned.length == 13 && scanned.startsWith(stored)) return true;
+    if (scanned == '$stored$check') return true;
     // Scanner configured as UPC-A: strips leading '0' from EAN-13 before sending
     // e.g. stored=000000100009, EAN-13=0000001000092, scanner sends=000001000092
-    if (scanned.length == 12) {
-      final withLeadingZero = '0$scanned';
-      if (withLeadingZero.startsWith(stored)) return true;
-    }
+    if (scanned.length == 12 && '0$scanned' == '$stored$check') return true;
     return false;
+  }
+
+  /// The check digit EAN-13 adds to a 12-digit code; null for anything else.
+  static String? _ean13CheckDigit(String twelve) {
+    if (!RegExp(r'^\d{12}$').hasMatch(twelve)) return null;
+    var sum = 0;
+    for (var i = 0; i < 12; i++) {
+      final d = twelve.codeUnitAt(i) - 0x30;
+      sum += i.isEven ? d : d * 3;
+    }
+    return '${(10 - sum % 10) % 10}';
+  }
+
+  /// When a scanned or typed code belongs to more than one product (two
+  /// were given the same barcode or SKU), says so and returns true, so
+  /// nothing is added rather than whichever came first. Variants of one
+  /// product sharing it with the product count as that one product.
+  bool _codeOnSeveralProducts(String code) {
+    final names = <String, String>{};
+    for (final entry in _variantsByProduct.entries) {
+      for (final v in entry.value) {
+        if (_barcodeMatches(v.barcodeNo, code) ||
+            (v.sku.isNotEmpty && v.sku.toLowerCase() == code.toLowerCase())) {
+          final p = _products.cast<Product?>().firstWhere(
+            (p) => p!.id == entry.key,
+            orElse: () => null,
+          );
+          if (p != null) names[p.id] = '${p.name} (${v.label})';
+        }
+      }
+    }
+    for (final p in _products) {
+      if (_barcodeMatches(p.barcodeNo, code) ||
+          p.sku.toLowerCase() == code.toLowerCase()) {
+        names.putIfAbsent(p.id, () => p.name);
+      }
+    }
+    if (names.length < 2) return false;
+    _showToast(
+      '${names.length} products have the code $code: '
+      '${names.values.join(', ')}. Change one in Inventory.',
+      isError: true,
+    );
+    return true;
   }
 
   Future<void> _loadProducts() async {
@@ -2583,6 +2633,11 @@ class _BillingScreenState extends State<BillingScreen> {
                           }
                           final query = v.trim();
                           if (query.isEmpty) {
+                            _searchFocus.requestFocus();
+                            return;
+                          }
+                          // A code two products share adds neither.
+                          if (_codeOnSeveralProducts(query)) {
                             _searchFocus.requestFocus();
                             return;
                           }
