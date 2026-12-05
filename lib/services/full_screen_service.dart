@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
@@ -16,7 +17,8 @@ import 'package:win32/win32.dart';
 /// It is done the way Windows programs do it: the window drops its frame
 /// and covers its whole monitor, which Windows treats as full screen and
 /// keeps the taskbar out of the way for. Leaving puts the frame back and
-/// the window where it was.
+/// the window where it was, at its normal size. Maximising the window
+/// (Windows' own box on the title bar) goes full screen as well.
 class FullScreenService {
   FullScreenService._();
 
@@ -42,10 +44,55 @@ class FullScreenService {
     try {
       final flag = await _flagFile();
       if (await flag.exists() && (await flag.readAsString()).trim() == '1') {
-        // There is no earlier place to go back to: leaving maximises it.
-        _enter(maximizeOnLeave: true);
+        _enter();
       }
     } catch (_) {}
+    // Windows' maximise (the title bar's box, a double-click on the title
+    // bar, Win+Up, or dragging the window to the top of the screen) goes
+    // full screen too. Windows tells only the window itself, so its state
+    // is looked at a few times a second.
+    Timer.periodic(const Duration(milliseconds: 200), (_) => _onMaximized());
+    HardwareKeyboard.instance.addHandler(_escLeaves);
+  }
+
+  /// Esc always leaves full screen, wherever the focus is (a text field,
+  /// the product grid, nothing at all), unless a dialog or menu is open:
+  /// Esc is theirs.
+  bool _escLeaves(KeyEvent event) {
+    if (event is! KeyDownEvent ||
+        event.logicalKey != LogicalKeyboardKey.escape ||
+        !isFullScreen.value ||
+        _popupOpen()) {
+      return false;
+    }
+    // Used here, so [onUnusedKey] doesn't switch straight back.
+    _claimedEscape = event;
+    toggle();
+    return true;
+  }
+
+  /// A dialog, menu or list holds the focus.
+  bool _popupOpen() {
+    final focused = FocusManager.instance.primaryFocus?.context;
+    final route = focused == null ? null : ModalRoute.of(focused);
+    return route is PopupRoute || (route != null && !route.isCurrent);
+  }
+
+  /// The window was maximised: full screen instead, remembered as the
+  /// button would. Leaving gives the normal-size window back (see [_enter]).
+  void _onMaximized() {
+    if (_switching || isFullScreen.value) return;
+    final window = _window();
+    if (window == 0 || IsZoomed(window) == 0) return;
+    _switching = true;
+    try {
+      _enter();
+      _remember(true).catchError((_) {});
+    } catch (_) {
+      // A window that won't switch just stays maximised.
+    } finally {
+      _switching = false;
+    }
   }
 
   /// For a screen that used this Esc itself (Billing clearing its
@@ -89,7 +136,7 @@ class FullScreenService {
     }
   }
 
-  void _enter({bool maximizeOnLeave = false}) {
+  void _enter() {
     final window = _window();
     if (window == 0) return;
     final monitor = calloc<MONITORINFO>()..ref.cbSize = sizeOf<MONITORINFO>();
@@ -103,7 +150,10 @@ class FullScreenService {
               0) {
         return;
       }
-      if (maximizeOnLeave) _before.ref.showCmd = SW_SHOWMAXIMIZED;
+      // Leaving always gives the normal-size window back, never a maximised
+      // one: maximising is how full screen is entered, so it would only go
+      // straight back in.
+      _before.ref.showCmd = SW_SHOWNORMAL;
       final style = GetWindowLongPtr(window, GWL_STYLE);
       // No longer maximised either (as SDL does it): a window still marked
       // maximised isn't maximised again when [_before] is put back.

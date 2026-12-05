@@ -223,6 +223,16 @@ class CartProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// How many of the line's units are given free (₹0): the gift icon by the
+  /// item's name, and its − / + once the line holds 2 or more.
+  void setFreeQty(String lineKey, int count) {
+    final i = _items.indexWhere((e) => e.lineKey == lineKey);
+    if (i < 0) return;
+    final item = _items[i];
+    item.freeQty = item.quantity <= 0 ? 0 : count.clamp(0, item.quantity);
+    notifyListeners();
+  }
+
   void setQuantity(String productId, int quantity, {int stock = 999999}) {
     final i = _items.indexWhere((e) => e.lineKey == productId);
     if (i < 0) return;
@@ -263,21 +273,11 @@ class CartProvider extends ChangeNotifier {
       gstBilled: gstBilled,
       customerName: customerName.isEmpty ? null : customerName,
       customerPhone: customerPhone.isEmpty ? null : customerPhone,
-      items: _items.map((i) => TransactionItem(
-        productId: i.product.id,
-        productName: i.product.name,
-        description: i.product.description,
-        price: i.unitPrice,
-        quantity: i.quantity,
-        variantId: i.variant?.id,
-        variantLabel: i.variant?.label,
-        // Freeze the rate actually charged, so reprinted receipts stay
-        // accurate even if the product's or store's rate changes later.
-        // Resolves to 0 for a tax-free product. On a bill that has rated
-        // lines, 0 on a line already means "sold tax-free" everywhere that
-        // reads bills back, which is exactly what this should record.
-        taxPercent: i.product.rateWith(taxRate),
-      )).toList(),
+      // Each line at its price, with any units given free as a ₹0 line of
+      // their own (CartItem.billLines). The rate is frozen per line: 0 for a
+      // tax-free product, which on a bill with rated lines already means
+      // "sold tax-free" everywhere that reads bills back.
+      items: _items.expand((i) => i.billLines(taxRate)).toList(),
       subtotal: subtotal,
       discountAmount: discountAmount,
       taxAmount: taxAmount,
@@ -343,16 +343,7 @@ class CartProvider extends ChangeNotifier {
       gstBilled: original.gstBilled,
       customerName: customerName.isEmpty ? null : customerName,
       customerPhone: customerPhone.isEmpty ? null : customerPhone,
-      items: _items.map((i) => TransactionItem(
-        productId: i.product.id,
-        productName: i.product.name,
-        description: i.product.description,
-        price: i.unitPrice,
-        quantity: i.quantity,
-        variantId: i.variant?.id,
-        variantLabel: i.variant?.label,
-        taxPercent: i.product.rateWith(taxRate),
-      )).toList(),
+      items: _items.expand((i) => i.billLines(taxRate)).toList(),
       subtotal: subtotal,
       discountAmount: discountAmount,
       taxAmount: taxAmount,

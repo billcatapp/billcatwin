@@ -1,4 +1,5 @@
 import 'product_variant.dart';
+import 'transaction_record.dart';
 
 class Product {
   final String id;
@@ -141,8 +142,47 @@ class CartItem {
 
   CartItem({required this.product, this.variant, this.quantity = 1});
 
-  double get unitPrice => variant?.price ?? product.price;
-  double get total => unitPrice * quantity;
+  /// How many of [quantity] are given free (the gift icon by the name):
+  /// charged at ₹0, so they add nothing to the bill or its tax, while still
+  /// selling and lowering stock.
+  int freeQty = 0;
+
+  /// Free units, never more than the line holds (its quantity may have gone
+  /// down since).
+  /// None on a returned (negative) line.
+  int get freeUnits => quantity <= 0 ? 0 : freeQty.clamp(0, quantity);
+
+  /// Every unit on the line is free.
+  bool get free => quantity > 0 && freeUnits >= quantity;
+
+  /// The price it sells at, whether or not any is given free.
+  double get listPrice => variant?.price ?? product.price;
+
+  double get unitPrice => free ? 0 : listPrice;
+
+  /// The line as it goes on the bill: the charged units at the price, and
+  /// the free units as their own ₹0 line beside them.
+  List<TransactionItem> billLines(double taxRate) {
+    TransactionItem line(double price, int qty) => TransactionItem(
+      productId: product.id,
+      productName: product.name,
+      description: product.description,
+      price: price,
+      quantity: qty,
+      variantId: variant?.id,
+      variantLabel: variant?.label,
+      // Freeze the rate actually charged, so reprinted receipts stay
+      // accurate even if the product's or store's rate changes later.
+      taxPercent: product.rateWith(taxRate),
+    );
+    final charged = quantity - freeUnits;
+    return [
+      if (charged != 0 || freeUnits == 0) line(listPrice, charged),
+      if (freeUnits > 0) line(0, freeUnits),
+    ];
+  }
+  /// What the line charges: only the units not given free.
+  double get total => listPrice * (quantity - freeUnits);
   String get sku =>
       variant?.sku.isNotEmpty == true ? variant!.sku : product.sku;
   int get stock => variant?.stock ?? product.stock;

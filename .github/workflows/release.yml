@@ -39,6 +39,27 @@ jobs:
             exit 1
           }
 
+      - name: Bundle the Visual C++ runtime
+        # billcat.exe and its plugins need MSVCP140.dll, VCRUNTIME140.dll and
+        # VCRUNTIME140_1.dll (Microsoft's Visual C++ runtime). PCs that never
+        # installed it showed "MSVCP140.dll was not found" and BillCat would not
+        # start. The installer is per-user, with no admin rights, so it cannot
+        # run Microsoft's runtime installer; the three DLLs go next to
+        # billcat.exe instead (app-local, as Microsoft allows), and so reach
+        # new installs and updates alike.
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC14*.CRT" -Directory |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $crt) {
+            Write-Output "::error::Visual C++ runtime not found on the build machine"
+            exit 1
+          }
+          foreach ($dll in 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') {
+            Copy-Item (Join-Path $crt.FullName $dll) "build\windows\x64\runner\Release\" -ErrorAction Stop
+          }
+          Write-Output "Bundled the runtime from $($crt.FullName)"
+
       - name: Zip release folder
         run: Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath "billcat-windows.zip"
 

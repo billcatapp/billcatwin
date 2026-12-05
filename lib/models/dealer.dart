@@ -5,6 +5,9 @@ class Dealer {
 
   /// Dealer's GST number (15 characters), empty when not entered.
   final String gstin;
+
+  /// Where the dealer is, empty when not entered.
+  final String address;
   final String notes;
   final String createdAt;
 
@@ -13,6 +16,7 @@ class Dealer {
     required this.name,
     this.phone = '',
     this.gstin = '',
+    this.address = '',
     this.notes = '',
     this.createdAt = '',
   });
@@ -22,6 +26,7 @@ class Dealer {
     'name': name,
     'phone': phone,
     'gstin': gstin,
+    'address': address,
     'notes': notes,
     'created_at': createdAt,
   };
@@ -31,6 +36,7 @@ class Dealer {
     name: m['name'] as String,
     phone: (m['phone'] as String?) ?? '',
     gstin: (m['gstin'] as String?) ?? '',
+    address: (m['address'] as String?) ?? '',
     notes: (m['notes'] as String?) ?? '',
     createdAt: (m['created_at'] as String?) ?? '',
   );

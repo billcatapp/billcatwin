@@ -271,7 +271,9 @@ class _BillingScreenState extends State<BillingScreen> {
   // Inventory's stock filter, set by clicking a header count: '' shows every
   // product, 'low' the low-stock ones, 'out' the out-of-stock ones.
   String _inventoryStockFilter = '';
-  double _rightPanelWidth = 375;
+  // Opens at its widest (the most the divider drags it to); it can still be
+  // dragged narrower.
+  double _rightPanelWidth = 580;
 
   // Reports state
   String _reportView = 'Sales';
@@ -712,6 +714,13 @@ class _BillingScreenState extends State<BillingScreen> {
   void initState() {
     super.initState();
     HardwareKeyboard.instance.addHandler(_handleGlobalKey);
+    FullScreenService.instance.isFullScreen.addListener(_fullScreenReminder);
+    // Opened full screen (left that way last time): the reminder too.
+    if (FullScreenService.instance.isFullScreen.value) {
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _fullScreenReminder(),
+      );
+    }
     _cleanupCupsOptions();
     _loadSettingsFromStorage();
     _loadProducts();
@@ -1955,6 +1964,7 @@ class _BillingScreenState extends State<BillingScreen> {
     _dealerFocusNodes.clear();
     _quotation.dispose();
     HardwareKeyboard.instance.removeHandler(_handleGlobalKey);
+    FullScreenService.instance.isFullScreen.removeListener(_fullScreenReminder);
     _printSafetyTimer?.cancel();
     _scanDebounce?.cancel();
     _scanFlushTimer?.cancel();
@@ -1979,6 +1989,35 @@ class _BillingScreenState extends State<BillingScreen> {
     _customPriceFocus.dispose();
     super.dispose();
   }
+
+  /// Going full screen hides Windows' title bar and its close button, so
+  /// each time it says how to get back.
+  void _fullScreenReminder() {
+    if (!mounted || !FullScreenService.instance.isFullScreen.value) return;
+    _showToastFor(
+      'Full screen: press Esc or the red ⏻ button to exit',
+      const Duration(seconds: 8),
+    );
+  }
+
+  /// [_showToast] that stays up for [duration] instead of 3 seconds.
+  void _showToastFor(String message, Duration duration) {
+    final shownAt = ++_toastSerial;
+    setState(() {
+      _toastMessage = message;
+      _toastIsError = false;
+      _toastVisible = true;
+    });
+    Future.delayed(duration, () {
+      if (mounted && shownAt == _toastSerial && _toastMessage == message) {
+        setState(() => _toastVisible = false);
+      }
+    });
+  }
+
+  /// Counts [_showToastFor]'s toasts, so a later one isn't hidden by an
+  /// earlier one's timer.
+  int _toastSerial = 0;
 
   void _showToast(String message, {bool isError = false}) {
     setState(() {
@@ -2405,17 +2444,19 @@ class _BillingScreenState extends State<BillingScreen> {
             _topBarIconBtn(Icons.print_outlined, 'Printer', _showPrinterDialog),
           ],
           const SizedBox(width: 8),
-          // Full screen: no Windows title bar or taskbar (Esc does the same).
+          _topBarIconBtn(Icons.settings_outlined, 'Settings', _openSettings),
+          const SizedBox(width: 8),
+          // Full screen, beside the profile with a power-style icon: no
+          // Windows title bar or taskbar (Esc does the same).
           ValueListenableBuilder<bool>(
             valueListenable: FullScreenService.instance.isFullScreen,
             builder: (context, full, _) => _topBarIconBtn(
-              full ? Icons.fullscreen_exit_rounded : Icons.fullscreen_rounded,
+              Icons.power_settings_new_rounded,
               full ? 'Exit full screen (Esc)' : 'Full screen (Esc)',
               FullScreenService.instance.toggle,
+              iconColor: AppColors.error,
             ),
           ),
-          const SizedBox(width: 8),
-          _topBarIconBtn(Icons.settings_outlined, 'Settings', _openSettings),
           const SizedBox(width: 16),
           // Profile avatar
           _buildProfileMenu(),
@@ -3456,6 +3497,15 @@ class _BillingScreenState extends State<BillingScreen> {
                   : ListView.separated(
                       padding: const EdgeInsets.symmetric(vertical: 4),
                       itemCount: cart.items.length + 1,
+                      // Lines below a deleted one keep their own row (and
+                      // don't slide in again) as they move up.
+                      findItemIndexCallback: (key) {
+                        if (key is! ValueKey<String>) return null;
+                        final i = cart.items.indexWhere(
+                          (item) => item.lineKey == key.value,
+                        );
+                        return i < 0 ? null : i;
+                      },
                       separatorBuilder: (_, i) => i < cart.items.length - 1
                           ? const Divider(
                               height: 1,
@@ -3472,6 +3522,9 @@ class _BillingScreenState extends State<BillingScreen> {
                               : _addCustomProductBtn(cart);
                         }
                         return _CartRow(
+                          // Keeps each line's own state (its animation)
+                          // with it when lines above are removed.
+                          key: ValueKey(cart.items[i].lineKey),
                           item: cart.items[i],
                           cart: cart,
                           currencySymbol: _currencySymbol,
@@ -4013,8 +4066,12 @@ class _BillingScreenState extends State<BillingScreen> {
             // Discount row
             Row(
               children: [
+                // A % discount names its rate here: DISCOUNT (10%).
                 Text(
-                  'DISCOUNT',
+                  cart.discountType == DiscountType.percent &&
+                          cart.discountValue > 0
+                      ? 'DISCOUNT (${_DiscountToggleState._figure(cart.discountValue)}%)'
+                      : 'DISCOUNT',
                   style: GoogleFonts.inter(
                     fontSize: 10,
                     fontWeight: FontWeight.w500,
@@ -4023,18 +4080,13 @@ class _BillingScreenState extends State<BillingScreen> {
                   ),
                 ),
                 const SizedBox(width: 10),
-                _DiscountToggle(
-                  key: _discountKey,
-                  cart: cart,
-                  currencySymbol: _currencySymbol,
-                ),
-                const Spacer(),
-                Text(
-                  '-${_fmt(cart.discountAmount)}',
-                  style: GoogleFonts.inter(
-                    fontSize: 13,
-                    color: AppColors.success,
-                    fontWeight: FontWeight.w700,
+                // The % / ₹ switch, and the discount figure on the right,
+                // typed straight into where it shows.
+                Expanded(
+                  child: _DiscountToggle(
+                    key: _discountKey,
+                    cart: cart,
+                    currencySymbol: _currencySymbol,
                   ),
                 ),
               ],
@@ -4071,7 +4123,10 @@ class _BillingScreenState extends State<BillingScreen> {
                     ),
                   ),
                   const SizedBox(width: 6),
-                  // A pencil; the box only while it's being typed in.
+                  // A pencil, as Discount has; tapped, the figure on the
+                  // right is typed in where it shows (no box).
+                  _roundOffPencil(cart),
+                  const Spacer(),
                   if (_roundOffOpen)
                     Focus(
                       skipTraversal: true,
@@ -4084,20 +4139,18 @@ class _BillingScreenState extends State<BillingScreen> {
                       child: _roundOffBox(cart),
                     )
                   else
-                    _roundOffPencil(cart),
-                  const Spacer(),
-                  Text(
-                    cart.roundOff.abs() < 0.005
-                        ? _fmt(0)
-                        : '${cart.roundOff >= 0 ? '+' : '-'}${_fmt(cart.roundOff.abs())}',
-                    style: GoogleFonts.inter(
-                      fontSize: 13,
-                      color: cart.roundOff.abs() < 0.005
-                          ? AppColors.textMuted
-                          : AppColors.textDark,
-                      fontWeight: FontWeight.w700,
+                    Text(
+                      cart.roundOff.abs() < 0.005
+                          ? _fmt(0)
+                          : '${cart.roundOff >= 0 ? '+' : '-'}${_fmt(cart.roundOff.abs())}',
+                      style: GoogleFonts.inter(
+                        fontSize: 13,
+                        color: cart.roundOff.abs() < 0.005
+                            ? AppColors.textMuted
+                            : AppColors.textDark,
+                        fontWeight: FontWeight.w700,
+                      ),
                     ),
-                  ),
                 ],
               ),
             ],
@@ -4120,13 +4173,19 @@ class _BillingScreenState extends State<BillingScreen> {
                     ),
                   ),
                   const SizedBox(height: 2),
-                  Text(
-                    '${_fmt(cart.total)}',
+                  // Each digit rolls to its new value as items, discounts
+                  // or round off change the total. Only the figure moves:
+                  // the bill's total itself is unchanged.
+                  _RollingFigure(
+                    text: _fmt(cart.total),
                     style: GoogleFonts.manrope(
                       fontSize: 28,
                       fontWeight: FontWeight.w900,
                       color: AppColors.primary,
                       letterSpacing: -1,
+                      // Digits of one width, so the figure doesn't jitter
+                      // sideways while it rolls.
+                      fontFeatures: const [FontFeature.tabularFigures()],
                     ),
                   ),
                 ],
@@ -4604,15 +4663,14 @@ class _BillingScreenState extends State<BillingScreen> {
     // A lone "-" is the start of an amount, not a mistake.
     final bad =
         text.isNotEmpty && text != '-' && _roundedFinal(cart, text) == null;
-    // Styled like the discount control beside it: 28px, 6px corners, a thin
-    // border on white; blue when focused, red when the figure is refused.
-    OutlineInputBorder border(Color c, [double w = 1]) => OutlineInputBorder(
-      borderRadius: BorderRadius.circular(6),
-      borderSide: BorderSide(color: c, width: w),
+    // Typed in where the amount shows, as the discount is: no box or line,
+    // just the figure and its cursor; red while the figure is refused.
+    final figure = GoogleFonts.inter(
+      fontSize: 13,
+      fontWeight: FontWeight.w700,
+      color: bad ? AppColors.error : AppColors.textDark,
     );
-    return SizedBox(
-      width: 92,
-      height: 28,
+    return _FitFigure(
       child: TextField(
         controller: _roundCtrl,
         focusNode: _roundFocus,
@@ -4622,47 +4680,22 @@ class _BillingScreenState extends State<BillingScreen> {
           FilteringTextInputFormatter.allow(RegExp(r'^-?\d*\.?\d{0,2}')),
         ],
         textAlign: TextAlign.right,
-        style: GoogleFonts.inter(
-          fontSize: 12,
-          fontWeight: FontWeight.w600,
-          color: AppColors.textDark,
-        ),
+        style: figure,
         onChanged: (v) => cart.setRoundedTotal(_roundedFinal(cart, v)),
         // Enter puts the cursor back on the search box for the next item.
         onSubmitted: (_) => _searchFocus.requestFocus(),
         decoration: InputDecoration(
-          hintText: 'off',
-          hintStyle: GoogleFonts.inter(
-            fontSize: 11.5,
-            color: AppColors.textMuted.withValues(alpha: 0.6),
-          ),
-          // A prefix icon, not prefixText: prefixText only appears once the
-          // box is focused. "−₹": what's typed comes off the total.
-          prefixIcon: Padding(
-            padding: const EdgeInsets.only(left: 8, right: 2),
-            child: Text(
-              '−$_currencySymbol',
-              style: GoogleFonts.inter(
-                fontSize: 12,
-                color: AppColors.textMuted,
-              ),
-            ),
-          ),
-          prefixIconConstraints: const BoxConstraints(),
+          hintText: '0',
+          hintStyle: figure.copyWith(color: AppColors.textMuted),
+          // "−₹": what's typed comes off the total.
+          prefixText: '−$_currencySymbol',
+          prefixStyle: figure,
           isDense: true,
-          contentPadding: const EdgeInsets.symmetric(
-            horizontal: 8,
-            vertical: 7,
-          ),
-          filled: true,
-          fillColor: Colors.white,
-          enabledBorder: bad
-              ? border(AppColors.error, 1.2)
-              : border(AppColors.border),
-          focusedBorder: bad
-              ? border(AppColors.error, 1.5)
-              : border(AppColors.accentBlue, 1.5),
-          disabledBorder: border(AppColors.border),
+          contentPadding: const EdgeInsets.symmetric(vertical: 6),
+          border: InputBorder.none,
+          enabledBorder: InputBorder.none,
+          focusedBorder: InputBorder.none,
+          disabledBorder: InputBorder.none,
         ),
       ),
     );
@@ -4675,7 +4708,7 @@ class _BillingScreenState extends State<BillingScreen> {
         // being added to it — without that the three rows read as though they
         // should sum to the total, and they do not.
         Text(
-          'TAX ($_taxLabel $_taxRateDisplay% INCL.)',
+          'TAX',
           style: GoogleFonts.inter(
             fontSize: 10,
             fontWeight: FontWeight.w500,
@@ -5374,7 +5407,12 @@ class _BillingScreenState extends State<BillingScreen> {
 
   // ── Top bar helper ───────────────────────────────────────────────────────────
 
-  Widget _topBarIconBtn(IconData icon, String tooltip, VoidCallback onTap) {
+  Widget _topBarIconBtn(
+    IconData icon,
+    String tooltip,
+    VoidCallback onTap, {
+    Color iconColor = AppColors.textMuted,
+  }) {
     return Tooltip(
       message: tooltip,
       child: InkWell(
@@ -5387,7 +5425,7 @@ class _BillingScreenState extends State<BillingScreen> {
             border: Border.all(color: AppColors.border),
             borderRadius: BorderRadius.circular(8),
           ),
-          child: Icon(icon, size: 18, color: AppColors.textMuted),
+          child: Icon(icon, size: 18, color: iconColor),
         ),
       ),
     );
@@ -11380,6 +11418,14 @@ class _BillingScreenState extends State<BillingScreen> {
                           },
                         );
                       } else {
+                        // Switching it on or off is the owner's: the passcode
+                        // first, both ways. The switch stays off unless it's
+                        // typed right.
+                        final ok = await _confirmOwnerPasscode(
+                          title: 'Turn on Staff Mode',
+                          subtitle: 'Enter the owner passcode',
+                        );
+                        if (!ok || !mounted) return;
                         setState(() {
                           _ownerLockEnabled = true;
                           _isOwnerMode = true;
@@ -11390,13 +11436,12 @@ class _BillingScreenState extends State<BillingScreen> {
                         ConnectivityService.instance.syncNow();
                       }
                     } else {
-                      // Locked to staff: the passcode first, or anyone at the
-                      // till could switch the lock off ("Forgot passcode?"
-                      // below is the way in when it's forgotten). The switch
-                      // stays on unless it's typed right.
-                      if (_ownerLockEnabled &&
-                          !_isOwnerMode &&
-                          _ownerPasscode.isNotEmpty) {
+                      // The passcode first, even when the owner unlocked the
+                      // till earlier and walked away, or anyone at it could
+                      // switch the lock off ("Forgot passcode?" in the box is the
+                      // way in when it's forgotten). The switch stays on
+                      // unless it's typed right.
+                      if (_ownerPasscode.isNotEmpty) {
                         final ok = await _confirmOwnerPasscode(
                           title: 'Turn off Staff Mode',
                           subtitle: 'Enter the owner passcode',
@@ -11418,7 +11463,10 @@ class _BillingScreenState extends State<BillingScreen> {
             ),
           ),
         ]),
-        if (_ownerLockEnabled) ...[
+        // Shown with Staff Mode off too: switching it on or off asks for the
+        // passcode, so it has to be changeable (or recoverable) either way.
+        // Changing it asks for the current one first.
+        ...[
           const SizedBox(height: 16),
           _settingsSectionHeader('OWNER PASSCODE'),
           const SizedBox(height: 12),
@@ -11470,58 +11518,8 @@ class _BillingScreenState extends State<BillingScreen> {
                 ),
               ),
             ),
-            // Under Change Passcode, as Windows puts "I forgot my PIN".
-            if (_ownerPasscode.isNotEmpty)
-              MouseRegion(
-                cursor: SystemMouseCursors.click,
-                child: GestureDetector(
-                  onTap: _forgotOwnerPasscode,
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 14,
-                    ),
-                    child: Row(
-                      children: [
-                        const Icon(
-                          Icons.help_outline_rounded,
-                          size: 18,
-                          color: Color(0xFF1D1D1F),
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                'Forgot passcode?',
-                                style: GoogleFonts.inter(
-                                  fontSize: 14,
-                                  fontWeight: FontWeight.w500,
-                                  color: const Color(0xFF1D1D1F),
-                                ),
-                              ),
-                              const SizedBox(height: 2),
-                              Text(
-                                'Get a code by email, then set a new passcode',
-                                style: GoogleFonts.inter(
-                                  fontSize: 11,
-                                  color: const Color(0xFF6E6E73),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        const Icon(
-                          Icons.chevron_right_rounded,
-                          size: 18,
-                          color: Color(0xFFAAAAAA),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
+            // "Forgot passcode?" is in the passcode box itself, where the
+            // passcode is asked for.
           ]),
         ],
         const SizedBox(height: 16),
@@ -13808,22 +13806,10 @@ class _BillingScreenState extends State<BillingScreen> {
         salesperson: _editingBill?.salesperson ?? _salesperson,
         customerName: cart.customerName.isEmpty ? null : cart.customerName,
         customerPhone: cart.customerPhone.isEmpty ? null : cart.customerPhone,
-        items: cart.items
-            .map(
-              (i) => TransactionItem(
-                productId: i.product.id,
-                productName: i.product.name,
-                // Variant lines must price and label off the variant, not the
-                // base product, or the preview won't match the real bill.
-                price: i.unitPrice,
-                quantity: i.quantity,
-                description: i.product.description,
-                variantId: i.variant?.id,
-                variantLabel: i.variant?.label,
-                taxPercent: i.product.rateWith(cart.taxRate),
-              ),
-            )
-            .toList(),
+        // Built exactly as the saved bill builds them (variants priced off
+        // the variant, free units as their own ₹0 line), so the preview
+        // matches the real bill.
+        items: cart.items.expand((i) => i.billLines(cart.taxRate)).toList(),
         subtotal: cart.subtotal,
         discountAmount: cart.discountAmount,
         taxAmount: cart.taxAmount,
@@ -25412,7 +25398,7 @@ class _BillingScreenState extends State<BillingScreen> {
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               Text(
-                                'Bulk Add Products',
+                                'Add Products',
                                 style: GoogleFonts.manrope(
                                   fontSize: 16,
                                   fontWeight: FontWeight.w700,
@@ -26572,10 +26558,14 @@ class _BillingScreenState extends State<BillingScreen> {
     final nameCtrl = TextEditingController(text: initialName);
     final phoneCtrl = TextEditingController();
     final gstinCtrl = TextEditingController();
+    final addressCtrl = TextEditingController();
     // Enter walks name -> phone -> GSTIN, and Enter on the GSTIN saves.
     final phoneFocus = FocusNode();
     final gstinFocus = FocusNode();
     String? error;
+    // The dealer's state: set from the GSTIN's first two digits as they are
+    // typed, or picked; the two have to agree to save.
+    var dealerState = '';
     final saved = await showDialog<Dealer>(
       context: context,
       builder: (dctx) => StatefulBuilder(
@@ -26594,12 +26584,21 @@ class _BillingScreenState extends State<BillingScreen> {
               return;
             }
             final gstin = gstinCtrl.text.replaceAll(' ', '').toUpperCase();
-            if (gstin.isNotEmpty &&
-                !RegExp(r'^[0-9]{2}[A-Z0-9]{13}$').hasMatch(gstin)) {
-              setD(
-                () => error =
-                    'GSTIN must be 15 letters/numbers, starting with the 2-digit state code.',
-              );
+            // Required, and checked as Settings checks the shop's own:
+            // length, state code, PAN and check character.
+            if (gstin.isEmpty) {
+              setD(() => error = "Enter the dealer's GSTIN.");
+              gstinFocus.requestFocus();
+              return;
+            }
+            if (dealerState.isEmpty) {
+              setD(() => error = "Select the dealer's state.");
+              return;
+            }
+            final problem = gstinProblem(gstin, state: dealerState);
+            if (problem != null) {
+              setD(() => error = 'GSTIN: $problem');
+              gstinFocus.requestFocus();
               return;
             }
             final dealer = Dealer(
@@ -26607,6 +26606,7 @@ class _BillingScreenState extends State<BillingScreen> {
               name: name,
               phone: phoneCtrl.text.trim(),
               gstin: gstin,
+              address: addressCtrl.text.trim(),
               createdAt: DateTime.now().toIso8601String(),
             );
             await LocalDbService.insertDealer(dealer);
@@ -26623,6 +26623,11 @@ class _BillingScreenState extends State<BillingScreen> {
               : stateCode.isNotEmpty
               ? '$stateCode – ${_gstStates[stateCode]}'
               : '${g.substring(0, 2)} is not a GST state code';
+          // Once all 15 are typed, what (if anything) is wrong with it,
+          // including a state picked that isn't the GSTIN's.
+          final gstinWrong = g.length == 15
+              ? gstinProblem(g, state: dealerState)
+              : null;
 
           return AlertDialog(
           backgroundColor: Colors.white,
@@ -26672,7 +26677,7 @@ class _BillingScreenState extends State<BillingScreen> {
                   decoration: _dlgInputDecor('Phone number'),
                 ),
                 const SizedBox(height: 16),
-                _dlgLabel('GSTIN (OPTIONAL)'),
+                _dlgLabel('GSTIN'),
                 const SizedBox(height: 6),
                 TextField(
                   controller: gstinCtrl,
@@ -26681,8 +26686,14 @@ class _BillingScreenState extends State<BillingScreen> {
                   textCapitalization: TextCapitalization.characters,
                   textInputAction: TextInputAction.done,
                   onSubmitted: (_) => save(),
-                  // Rebuilds so the state line follows the typing.
-                  onChanged: (_) => setD(() {}),
+                  // The first two digits pick the state as they are typed.
+                  onChanged: (v) => setD(() {
+                    // A "GSTIN" message goes once the GSTIN is typed again;
+                    // the live note under the box says what's still wrong.
+                    error = null;
+                    final code = _gstStateCode(v.replaceAll(' ', ''));
+                    if (code.isNotEmpty) dealerState = _gstStates[code]!;
+                  }),
                   style: GoogleFonts.inter(
                     fontSize: 13,
                     color: AppColors.textDark,
@@ -26691,7 +26702,19 @@ class _BillingScreenState extends State<BillingScreen> {
                     'e.g. 33ABCDE1234F1Z5',
                   ).copyWith(counterText: ''),
                 ),
-                if (stateLine != null) ...[
+                if (gstinWrong != null) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    gstinWrong,
+                    style: GoogleFonts.inter(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                      color: AppColors.error,
+                    ),
+                  ),
+                ] else if (stateLine != null && stateCode.isEmpty) ...[
+                  // A good code now shows in the State box below; only a
+                  // wrong one is said here.
                   const SizedBox(height: 6),
                   Text(
                     'STATE  $stateLine',
@@ -26699,12 +26722,41 @@ class _BillingScreenState extends State<BillingScreen> {
                       fontSize: 11.5,
                       fontWeight: FontWeight.w600,
                       letterSpacing: 0.3,
-                      color: stateCode.isNotEmpty
-                          ? AppColors.accent
-                          : AppColors.error,
+                      color: AppColors.error,
                     ),
                   ),
                 ],
+                const SizedBox(height: 16),
+                _dlgLabel('STATE'),
+                const SizedBox(height: 6),
+                _SettingsSelect(
+                  value: dealerState,
+                  options: [
+                    ..._gstStateOptions,
+                    // 97 (Other Territory) isn't in the list Settings shows.
+                    if (dealerState.isNotEmpty &&
+                        !_gstStateOptions.any((o) => o.$1 == dealerState))
+                      (dealerState, dealerState),
+                  ],
+                  hint: 'Select state',
+                  onChanged: (v) => setD(() {
+                    dealerState = v;
+                    error = null;
+                  }),
+                ),
+                const SizedBox(height: 16),
+                _dlgLabel('ADDRESS (OPTIONAL)'),
+                const SizedBox(height: 6),
+                TextField(
+                  controller: addressCtrl,
+                  minLines: 1,
+                  maxLines: 3,
+                  style: GoogleFonts.inter(
+                    fontSize: 13,
+                    color: AppColors.textDark,
+                  ),
+                  decoration: _dlgInputDecor('Shop / street, city, pincode'),
+                ),
                 if (error != null) ...[
                   const SizedBox(height: 10),
                   Text(
@@ -27795,17 +27847,40 @@ class _BillingScreenState extends State<BillingScreen> {
   /// the sales table, the GST page and every export agree. Null when no line
   /// carried a rate above 0%, or the bill can't be attributed to a rate.
   ({double taxable, double tax})? _salesRowGst(TransactionRecord t) {
-    final split = _gstSplitBill(t, _gstFallbackRate(t));
-    if (!split.split) return null;
     var taxable = 0.0;
     var tax = 0.0;
-    for (final e in split.byRate.entries) {
-      if (e.key <= 0) continue;
-      taxable += e.value.$1;
-      tax += e.value.$2;
+    for (final v in _gstSlabs(t).values) {
+      taxable += v.$1;
+      tax += v.$2;
     }
     if (taxable == 0 && tax == 0) return null;
     return (taxable: taxable, tax: tax);
+  }
+
+  /// A bill's GST by rate (taxable value, tax), rates above 0 only, for the
+  /// GST page, its exports and the Sales page. Normally [_gstSplitBill]. A
+  /// bill that split can't attribute (its lines don't add up to its saved
+  /// amounts: edited after saving, say, or made in the Mac app) used to drop
+  /// out of the GST page and its export without a word; it now counts as one
+  /// slab with its own saved taxable value and tax, at the rate the two give.
+  /// Empty when the bill carries no GST.
+  Map<double, (double, double)> _gstSlabs(TransactionRecord t) {
+    final split = _gstSplitBill(t, _gstFallbackRate(t));
+    if (split.split) {
+      return {
+        for (final e in split.byRate.entries)
+          if (e.key > 0) e.key: e.value,
+      };
+    }
+    if (t.taxAmount.abs() < 0.005) return const {};
+    final taxable =
+        t.subtotal - t.discountAmount - (t.priceIncludesTax ? t.taxAmount : 0);
+    if (taxable.abs() < 0.005) return const {};
+    final derived = t.taxAmount / taxable * 100;
+    if (!derived.isFinite || derived <= 0 || derived > 100) return const {};
+    // Two decimals, as [_gstFallbackRate] keeps them.
+    final rate = double.parse(derived.toStringAsFixed(2));
+    return {rate: (taxable, t.taxAmount)};
   }
 
   /// Save dialog shared by the sales exports. Returns null if cancelled, and
@@ -28712,6 +28787,16 @@ class _BillingScreenState extends State<BillingScreen> {
                           color: AppColors.textMuted,
                         ),
                       ),
+                    if (d.address.isNotEmpty)
+                      Text(
+                        d.address,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: GoogleFonts.inter(
+                          fontSize: 11.5,
+                          color: AppColors.textMuted,
+                        ),
+                      ),
                   ],
                 ),
               ),
@@ -29129,6 +29214,16 @@ class _BillingScreenState extends State<BillingScreen> {
       recTax += t.taxAmount;
       final r = _gstSplitBill(t, _gstFallbackRate(t));
       if (!r.split) {
+        // Counted at its own saved figures, as the register lists it (see
+        // _gstSlabs); unallocated only when even those give no rate.
+        final saved = _gstSlabs(t);
+        if (saved.isNotEmpty) {
+          saved.forEach((rate, v) {
+            final prev = byRate[rate] ?? (0.0, 0.0);
+            byRate[rate] = (prev.$1 + v.$1, prev.$2 + v.$2);
+          });
+          continue;
+        }
         unTaxable += taxable;
         unTax += t.taxAmount;
         continue;
@@ -29419,6 +29514,11 @@ class _BillingScreenState extends State<BillingScreen> {
       fileName: baseName,
     );
     if (path == null || !mounted) return;
+    // The period's bills as they are now, not as the page loaded them when
+    // it was opened: bills made since (here, or synced from another till)
+    // were missing from the export.
+    await _loadGstPage();
+    if (!mounted) return;
     final bundle = Archive();
     // Each part reports its own "nothing in this period" and adds nothing,
     // so the bundle holds whatever had something to export.
@@ -29806,15 +29906,12 @@ class _BillingScreenState extends State<BillingScreen> {
     var excludedTaxable = 0.0;
 
     for (final t in txns) {
-      final split = _gstSplitBill(t, _gstFallbackRate(t));
-      // Unsplittable bills (see _gstSplitBill) can't be attributed to a rate,
-      // so they belong with the excluded set rather than in a rate row.
-      final taxed = split.split
-          ? {
-              for (final e in split.byRate.entries)
-                if (e.key > 0 && (only == null || e.key == only)) e.key: e.value,
-            }
-          : const <double, (double, double)>{};
+      // By rate; a bill the rate split can't attribute counts at its own
+      // saved figures (see _gstSlabs) rather than going missing.
+      final taxed = {
+        for (final e in _gstSlabs(t).entries)
+          if (only == null || e.key == only) e.key: e.value,
+      };
       if (taxed.isEmpty) {
         excluded++;
         excludedTaxable += t.subtotal - t.discountAmount;
@@ -31013,28 +31110,33 @@ class _BillingScreenState extends State<BillingScreen> {
 
     final sorted = [...txns]..sort((a, b) => a.createdAt.compareTo(b.createdAt));
 
-    final b = StringBuffer();
-    b.writeln(
-      'GST,NAME,INV_NO,INV_DATE,NET_AMT,POS,RC,APP_TAX,ITYPE,EC,TAX,TAXABLE,'
-      'TAX_AMT,IGST,CGST,SGST',
-    );
+    const header =
+        'GST,NAME,INV_NO,INV_DATE,NET_AMT,POS,RC,APP_TAX,ITYPE,EC,TAX,TAXABLE,'
+        'TAX_AMT,IGST,CGST,SGST';
+    final b = StringBuffer()..writeln(header);
+    // The same rows again, split: sales in one, returns and exchanges (the
+    // RTN/ and EXC/ bills that reverse a sale) in the other, so the bundle
+    // gives them an Excel file each instead of one mixed list.
+    final salesRows = StringBuffer();
+    final returnRows = StringBuffer();
     void row(TransactionRecord t, double rate, double taxable, double tax) {
-      b.writeln(
-        ',${_csvCell(t.customerName ?? '')},${_csvCell(t.displayInvoice)},'
-        '${d(t.createdAt)},${n(t.total)},${_csvCell(pos)},N,,Regular,,'
-        '${_formatRate(rate)},${n(taxable)},${n(tax)},0,'
-        '${n(tax / 2)},${n(tax / 2)}',
-      );
+      final line =
+          ',${_csvCell(t.customerName ?? '')},${_csvCell(t.displayInvoice)},'
+          '${d(t.createdAt)},${n(t.total)},${_csvCell(pos)},N,,Regular,,'
+          '${_formatRate(rate)},${n(taxable)},${n(tax)},0,'
+          '${n(tax / 2)},${n(tax / 2)}';
+      b.writeln(line);
+      (t.isReturn ? returnRows : salesRows).writeln(line);
     }
 
-    // One row per tax rate per bill, like the B2BINV sheet. Every bill here
-    // already splits by rate (_gstTaxableBills drops the ones that don't), so
-    // the CSV covers the same bills as the GST page.
+    // One row per tax rate per bill, like the B2BINV sheet, from the same
+    // slabs as the GST page (a bill the rate split can't attribute is one
+    // row at its saved figures), so the file covers the same bills.
     for (final t in sorted) {
-      final split = _gstSplitBill(t, _gstFallbackRate(t));
-      final rates = split.byRate.keys.where((r) => r > 0).toList()..sort();
+      final slabs = _gstSlabs(t);
+      final rates = slabs.keys.toList()..sort();
       for (final r in rates) {
-        final v = split.byRate[r]!;
+        final v = slabs[r]!;
         // A free item at a different rate leaves a slab worth nothing.
         if (v.$1.abs() < 0.005 && v.$2.abs() < 0.005) continue;
         row(t, r, v.$1, v.$2);
@@ -31044,10 +31146,11 @@ class _BillingScreenState extends State<BillingScreen> {
     final slug = periodLabel
         .replaceAll(RegExp(r'[^A-Za-z0-9]+'), '-')
         .toLowerCase();
-    // Part of the GST report bundle: becomes the Sales Excel file of
-    // the bundle instead of being saved here.
+    // Part of the GST report bundle: becomes the Sales Excel file of the
+    // bundle, and the returns the Returns one, instead of being saved here.
     if (sheets != null) {
-      sheets['Sales'] = b.toString();
+      if (salesRows.isNotEmpty) sheets['Sales'] = '$header\n$salesRows';
+      if (returnRows.isNotEmpty) sheets['Returns'] = '$header\n$returnRows';
       return;
     }
     final path = await FilePicker.platform.saveFile(
@@ -33294,6 +33397,7 @@ class _BillingScreenState extends State<BillingScreen> {
             'Enter 4-digit passcode',
             enteredDigits,
             ctx,
+            canForget: true,
           );
         },
       ),
@@ -33361,7 +33465,7 @@ class _BillingScreenState extends State<BillingScreen> {
   }
 
   /// Security's Change Passcode: the passcode in use first, so whoever is at
-  /// the till can't change it; "Forgot passcode?" under it is the way in
+  /// the till can't change it; "Forgot passcode?" in that box is the way in
   /// when it's forgotten ([_forgotOwnerPasscode]).
   Future<void> _changeOwnerPasscode() async {
     if (_ownerPasscode.isEmpty) {
@@ -33482,14 +33586,20 @@ class _BillingScreenState extends State<BillingScreen> {
               }
             });
           }
-          return _buildPasscodeDialog(title, subtitle, enteredDigits, ctx);
+          return _buildPasscodeDialog(
+            title,
+            subtitle,
+            enteredDigits,
+            ctx,
+            canForget: true,
+          );
         },
       ),
     );
     return ok == true;
   }
 
-  /// Security's "Forgot passcode?": proves it's the owner the Forgot password
+  /// The passcode box's "Forgot passcode?": proves it's the owner the Forgot password
   /// way, with a 6-digit code emailed to the BillCat account, then sets a new
   /// passcode without asking for the old one.
   Future<void> _forgotOwnerPasscode() async {
@@ -33718,13 +33828,22 @@ class _BillingScreenState extends State<BillingScreen> {
     String title,
     String subtitle,
     ValueNotifier<String> digits,
-    BuildContext ctx,
-  ) {
+    BuildContext ctx, {
+    bool canForget = false,
+  }) {
     return _PasscodeDialog(
       title: title,
       subtitle: subtitle,
       digits: digits,
       onCancel: () => Navigator.pop(ctx),
+      // Closes this box and resets the passcode by email; what it was asked
+      // for is then done again with the new passcode.
+      onForgot: canForget
+          ? () {
+              Navigator.pop(ctx);
+              _forgotOwnerPasscode();
+            }
+          : null,
     );
   }
 
@@ -36640,6 +36759,7 @@ class _CartRow extends StatefulWidget {
   final String currencySymbol;
   final String taxLabel;
   const _CartRow({
+    super.key,
     required this.item,
     required this.cart,
     required this.currencySymbol,
@@ -36649,10 +36769,42 @@ class _CartRow extends StatefulWidget {
   State<_CartRow> createState() => _CartRowState();
 }
 
-class _CartRowState extends State<_CartRow> {
+class _CartRowState extends State<_CartRow>
+    with SingleTickerProviderStateMixin {
   bool _editing = false;
   late TextEditingController _qtyCtrl;
   final _qtyFocus = FocusNode();
+
+  /// A new line slides in; adding more of it flashes the line; deleting it
+  /// folds it away ([_removeAnimated]).
+  late final AnimationController _arrive = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 320),
+    reverseDuration: const Duration(milliseconds: 340),
+  )..forward();
+  late int _seenQty = widget.item.quantity;
+  int _adds = 0;
+  bool _leaving = false;
+
+  /// Folds the line away, then takes it off the bill.
+  void _removeAnimated() {
+    if (_leaving) return;
+    _leaving = true;
+    final key = widget.item.lineKey;
+    final cart = widget.cart;
+    _arrive.reverse().then((_) => cart.removeItem(key));
+  }
+
+  static double _textWidth(String text, TextStyle style) {
+    final painter = TextPainter(
+      text: TextSpan(text: text, style: style),
+      maxLines: 1,
+      textDirection: TextDirection.ltr,
+    )..layout();
+    final width = painter.width;
+    painter.dispose();
+    return width;
+  }
 
   @override
   void initState() {
@@ -36665,6 +36817,7 @@ class _CartRowState extends State<_CartRow> {
 
   @override
   void dispose() {
+    _arrive.dispose();
     _qtyCtrl.dispose();
     _qtyFocus.dispose();
     super.dispose();
@@ -36675,7 +36828,7 @@ class _CartRowState extends State<_CartRow> {
     if (v > 0) {
       widget.cart.setQuantity(widget.item.lineKey, v, stock: widget.item.stock);
     } else {
-      widget.cart.removeItem(widget.item.lineKey);
+      _removeAnimated();
     }
     if (mounted) setState(() => _editing = false);
   }
@@ -36683,35 +36836,112 @@ class _CartRowState extends State<_CartRow> {
   @override
   Widget build(BuildContext context) {
     if (!_editing) _qtyCtrl.text = '${widget.item.quantity}';
+    if (widget.item.quantity > _seenQty) _adds++;
+    _seenQty = widget.item.quantity;
+    // In: slides and fades in. Out: fades first, while the space closes
+    // gently (eased at both ends, so it doesn't snap shut).
+    final arrive = CurvedAnimation(
+      parent: _arrive,
+      curve: Curves.easeOutCubic,
+      reverseCurve: Curves.easeInOutCubic,
+    );
+    final opacity = CurvedAnimation(
+      parent: _arrive,
+      curve: Curves.easeOut,
+      reverseCurve: const Interval(0.45, 1, curve: Curves.easeIn),
+    );
+    return SizeTransition(
+      sizeFactor: arrive,
+      alignment: Alignment.topCenter,
+      child: FadeTransition(
+        opacity: opacity,
+        child: SlideTransition(
+          position: Tween<Offset>(
+            begin: const Offset(0.06, 0),
+            end: Offset.zero,
+          ).animate(arrive),
+          child: TweenAnimationBuilder<double>(
+            key: ValueKey(_adds),
+            tween: Tween<double>(begin: _adds == 0 ? 0 : 1, end: 0),
+            duration: const Duration(milliseconds: 700),
+            curve: Curves.easeOut,
+            builder: (context, glow, row) => DecoratedBox(
+              decoration: BoxDecoration(
+                color: AppColors.primary.withValues(alpha: 0.08 * glow),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: row,
+            ),
+            child: _buildRow(),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildRow() {
+    final nameStyle = GoogleFonts.inter(
+      fontSize: 13,
+      fontWeight: FontWeight.w600,
+      color: AppColors.primary,
+    );
+    final skuText = 'SKU: ${widget.item.product.sku}'.toUpperCase();
+    final skuStyle = GoogleFonts.inter(
+      fontSize: 10,
+      fontWeight: FontWeight.w300,
+      color: AppColors.textMuted.withValues(alpha: 0.6),
+      letterSpacing: 0.5,
+    );
+    final nameColumn = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          widget.item.displayName,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: nameStyle,
+        ),
+        const SizedBox(height: 2),
+        Text(skuText, style: skuStyle),
+      ],
+    );
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 18),
       child: Row(
         children: [
+          // Free: at the middle of the space before the quantity, the same
+          // spot on every line. A name too long for the left half keeps its
+          // room and pushes it right instead.
           Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  widget.item.displayName,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: GoogleFonts.inter(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: AppColors.primary,
+            child: LayoutBuilder(
+              builder: (context, box) {
+                const slot = 72.0;
+                final half = max(0.0, (box.maxWidth - slot) / 2);
+                final fitsLeft =
+                    max(
+                      _textWidth(widget.item.displayName, nameStyle),
+                      _textWidth(skuText, skuStyle),
+                    ) <=
+                    half;
+                final free = SizedBox(
+                  width: slot,
+                  child: Center(
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: _freeControl(),
+                    ),
                   ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  'SKU: ${widget.item.product.sku}'.toUpperCase(),
-                  style: GoogleFonts.inter(
-                    fontSize: 10,
-                    fontWeight: FontWeight.w300,
-                    color: AppColors.textMuted.withValues(alpha: 0.6),
-                    letterSpacing: 0.5,
-                  ),
-                ),
-              ],
+                );
+                return Row(
+                  children: fitsLeft
+                      ? [
+                          SizedBox(width: half, child: nameColumn),
+                          free,
+                          const Spacer(),
+                        ]
+                      : [Expanded(child: nameColumn), free],
+                );
+              },
             ),
           ),
           // Qty controls
@@ -36730,7 +36960,10 @@ class _CartRowState extends State<_CartRow> {
               children: [
                 _qtyBtn(
                   Icons.remove,
-                  () => widget.cart.decrement(widget.item.lineKey),
+                  // The last one going takes the line away: folded out.
+                  () => widget.item.quantity > 1
+                      ? widget.cart.decrement(widget.item.lineKey)
+                      : _removeAnimated(),
                 ),
                 GestureDetector(
                   onTap: () {
@@ -36793,21 +37026,29 @@ class _CartRowState extends State<_CartRow> {
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
                 // Line total (pre-tax); tax is shown once in the summary below.
+                // A line given free reads FREE, its usual price struck out.
                 Text(
-                  _moneyFmt(widget.currencySymbol, widget.item.total),
+                  widget.item.free
+                      ? 'FREE'
+                      : _moneyFmt(widget.currencySymbol, widget.item.total),
                   style: GoogleFonts.inter(
                     fontSize: 13,
                     fontWeight: FontWeight.w700,
-                    color: AppColors.primary,
+                    color: widget.item.free
+                        ? AppColors.success
+                        : AppColors.primary,
                   ),
                 ),
                 const SizedBox(height: 1),
                 Text(
-                  '${_moneyFmt(widget.currencySymbol, widget.item.unitPrice)}/unit',
+                  '${_moneyFmt(widget.currencySymbol, widget.item.listPrice)}/unit',
                   style: GoogleFonts.inter(
                     fontSize: 9,
                     color: AppColors.textMuted.withValues(alpha: 0.6),
                     fontWeight: FontWeight.w300,
+                    decoration: widget.item.free
+                        ? TextDecoration.lineThrough
+                        : null,
                   ),
                 ),
               ],
@@ -36817,7 +37058,7 @@ class _CartRowState extends State<_CartRow> {
             width: 28,
             child: Center(
               child: GestureDetector(
-                onTap: () => widget.cart.removeItem(widget.item.lineKey),
+                onTap: _removeAnimated,
                 child: Icon(
                   Icons.close_rounded,
                   size: 18,
@@ -36827,6 +37068,152 @@ class _CartRowState extends State<_CartRow> {
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  /// The glow icon between the name and the quantity, with ×n beside it
+  /// while n are free. On a line of one it toggles free; with 2 or more on
+  /// the line, it pops up − n + to pick how many of them are free.
+  Widget _freeControl() {
+    final item = widget.item;
+    final freeN = item.freeUnits;
+    final on = freeN > 0;
+    const green = AppColors.success;
+    const greenDark = Color(0xFF047857);
+    Widget sparkle(VoidCallback onTap) => Tooltip(
+      message: item.quantity >= 2
+          ? 'How many free'
+          : (on ? 'Charge it again' : 'Give it free'),
+      child: GestureDetector(
+        onTap: onTap,
+        // Just the sparkle, no box: grey, glowing green while some are free.
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          child: Padding(
+          padding: const EdgeInsets.all(4),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              AnimatedSwitcher(
+                duration: const Duration(milliseconds: 250),
+                child: Icon(
+                  Icons.auto_awesome_rounded,
+                  key: ValueKey(on),
+                  size: 18,
+                  color: on ? green : AppColors.textMuted,
+                  shadows: on
+                      ? const [
+                          Shadow(color: Color(0xCC10B981), blurRadius: 10),
+                        ]
+                      : null,
+                ),
+              ),
+              AnimatedSwitcher(
+                duration: const Duration(milliseconds: 220),
+                transitionBuilder: (child, a) => ScaleTransition(
+                  scale: CurvedAnimation(parent: a, curve: Curves.easeOutBack),
+                  child: child,
+                ),
+                child: on
+                    ? Padding(
+                        key: ValueKey(freeN),
+                        padding: const EdgeInsets.only(left: 3),
+                        child: Text(
+                          '×$freeN',
+                          style: GoogleFonts.inter(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                            color: greenDark,
+                          ),
+                        ),
+                      )
+                    : const SizedBox.shrink(key: ValueKey(0)),
+              ),
+            ],
+          ),
+          ),
+        ),
+      ),
+    );
+    if (item.quantity < 2) {
+      return sparkle(() => widget.cart.setFreeQty(item.lineKey, on ? 0 : 1));
+    }
+    Widget step(IconData glyph, VoidCallback? tap) => InkWell(
+      onTap: tap,
+      borderRadius: BorderRadius.circular(6),
+      child: Padding(
+        padding: const EdgeInsets.all(6),
+        child: Icon(
+          glyph,
+          size: 16,
+          color: tap == null ? AppColors.border : greenDark,
+        ),
+      ),
+    );
+    return MenuAnchor(
+      alignmentOffset: const Offset(0, 4),
+      style: MenuStyle(
+        backgroundColor: const WidgetStatePropertyAll(Colors.white),
+        elevation: const WidgetStatePropertyAll(6),
+        padding: const WidgetStatePropertyAll(
+          EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+        ),
+        shape: WidgetStatePropertyAll(
+          RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+        ),
+      ),
+      menuChildren: [
+        ListenableBuilder(
+          listenable: widget.cart,
+          builder: (context, _) {
+            final n = item.freeUnits;
+            return Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.auto_awesome_rounded, size: 14, color: green),
+                const SizedBox(width: 6),
+                Text(
+                  'FREE',
+                  style: GoogleFonts.inter(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.6,
+                    color: greenDark,
+                  ),
+                ),
+                const SizedBox(width: 6),
+                step(
+                  Icons.remove,
+                  n > 0
+                      ? () => widget.cart.setFreeQty(item.lineKey, n - 1)
+                      : null,
+                ),
+                SizedBox(
+                  width: 44,
+                  child: Text(
+                    '$n / ${item.quantity}',
+                    textAlign: TextAlign.center,
+                    style: GoogleFonts.inter(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                      color: AppColors.textDark,
+                    ),
+                  ),
+                ),
+                step(
+                  Icons.add,
+                  n < item.quantity
+                      ? () => widget.cart.setFreeQty(item.lineKey, n + 1)
+                      : null,
+                ),
+              ],
+            );
+          },
+        ),
+      ],
+      builder: (context, controller, _) => sparkle(
+        () => controller.isOpen ? controller.close() : controller.open(),
       ),
     );
   }
@@ -37532,6 +37919,223 @@ class _TaxSummaryRowState extends State<_TaxSummaryRow> {
   }
 }
 
+/// The bill's total, each digit rolling to its new value like a meter
+/// instead of the whole figure jumping. Places are counted from the right,
+/// so the rupees and paise keep their places; a place the total gains (₹0 to
+/// ₹1,000) opens up and rolls in from 0, and one it loses folds away. The ₹
+/// (and a minus) stay put in front.
+class _RollingFigure extends StatefulWidget {
+  final String text;
+  final TextStyle style;
+  const _RollingFigure({required this.text, required this.style});
+
+  @override
+  State<_RollingFigure> createState() => _RollingFigureState();
+}
+
+class _FigurePlace {
+  _FigurePlace(this.char, this.controller, {required this.fresh})
+    : shown = CurvedAnimation(
+        parent: controller,
+        curve: Curves.easeOutCubic,
+        reverseCurve: Curves.easeInOutCubic,
+      );
+  String char;
+  final AnimationController controller;
+  final CurvedAnimation shown;
+
+  /// Opened after the figure first showed: its digit rolls in from 0.
+  final bool fresh;
+  bool leaving = false;
+
+  void dispose() {
+    shown.dispose();
+    controller.dispose();
+  }
+}
+
+class _RollingFigureState extends State<_RollingFigure>
+    with TickerProviderStateMixin {
+  /// By place, counted from the right: 1 is the last paisa.
+  final _places = <int, _FigurePlace>{};
+  String _prefix = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _sync(animate: false);
+  }
+
+  @override
+  void didUpdateWidget(covariant _RollingFigure oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.text != widget.text) _sync(animate: true);
+  }
+
+  @override
+  void dispose() {
+    for (final p in _places.values) {
+      p.dispose();
+    }
+    super.dispose();
+  }
+
+  void _sync({required bool animate}) {
+    final text = widget.text;
+    _prefix = RegExp(r'^\D*').stringMatch(text) ?? '';
+    final body = text.substring(_prefix.length);
+    final n = body.length;
+    for (var place = 1; place <= n; place++) {
+      final char = body[n - place];
+      final existing = _places[place];
+      if (existing != null) {
+        existing.char = char;
+        if (existing.leaving) {
+          existing.leaving = false;
+          existing.controller.forward();
+        }
+        continue;
+      }
+      final controller = AnimationController(
+        vsync: this,
+        duration: const Duration(milliseconds: 600),
+        reverseDuration: const Duration(milliseconds: 450),
+        value: animate ? 0 : 1,
+      );
+      _places[place] = _FigurePlace(char, controller, fresh: animate);
+      controller.forward();
+    }
+    for (final entry in _places.entries.toList()) {
+      final p = entry.value;
+      if (entry.key <= n || p.leaving) continue;
+      p.leaving = true;
+      p.controller.reverse().then((_) {
+        if (!mounted || !p.leaving) return;
+        setState(() => _places.remove(entry.key));
+        p.dispose();
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final style = widget.style;
+    final order = _places.keys.toList()..sort((a, b) => b.compareTo(a));
+    return Semantics(
+      label: widget.text,
+      excludeSemantics: true,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (_prefix.isNotEmpty) Text(_prefix, style: style),
+          for (final place in order)
+            SizeTransition(
+              key: ValueKey(place),
+              axis: Axis.horizontal,
+              sizeFactor: _places[place]!.shown,
+              alignment: Alignment.centerRight,
+              child: FadeTransition(
+                opacity: _places[place]!.shown,
+                child: RegExp(r'^\d$').hasMatch(_places[place]!.char)
+                    ? _RollingDigit(
+                        key: const ValueKey('digit'),
+                        digit: int.parse(_places[place]!.char),
+                        from: _places[place]!.fresh ? 0 : null,
+                        style: style,
+                      )
+                    : Text(
+                        _places[place]!.char,
+                        key: ValueKey('c${_places[place]!.char}'),
+                        style: style,
+                      ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _RollingDigit extends StatefulWidget {
+  final int digit;
+
+  /// Rolls in from this digit when first shown; null shows [digit] still.
+  final double? from;
+  final TextStyle style;
+  const _RollingDigit({
+    super.key,
+    required this.digit,
+    this.from,
+    required this.style,
+  });
+
+  @override
+  State<_RollingDigit> createState() => _RollingDigitState();
+}
+
+class _RollingDigitState extends State<_RollingDigit> {
+  /// Where the roll is heading. Each change takes the short way round
+  /// (9 → 0 rolls one step up, not nine down).
+  late double _target = widget.digit.toDouble();
+
+  @override
+  void didUpdateWidget(covariant _RollingDigit oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    var step = (widget.digit - _target.round()) % 10;
+    if (step > 5) step -= 10;
+    _target += step;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    Text face(int d) => Text('${d % 10}', style: widget.style);
+    return TweenAnimationBuilder<double>(
+      tween: Tween<double>(begin: widget.from, end: _target),
+      duration: const Duration(milliseconds: 900),
+      curve: Curves.easeOutCubic,
+      builder: (context, v, _) {
+        final low = v.floor();
+        final frac = v - low;
+        return ClipRect(
+          child: Stack(
+            children: [
+              // Sizes the slot; tabular digits are all this wide.
+              Opacity(opacity: 0, child: face(0)),
+              Positioned.fill(
+                child: FractionalTranslation(
+                  translation: Offset(0, -frac),
+                  child: face(low),
+                ),
+              ),
+              if (frac > 0)
+                Positioned.fill(
+                  child: FractionalTranslation(
+                    translation: Offset(0, 1 - frac),
+                    child: face(low + 1),
+                  ),
+                ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// A figure typed in place (the discount, the round off): only as wide as
+/// what's in it, so the "-" or "−₹" before it sits right against the number
+/// instead of at the far side of a fixed-width box.
+class _FitFigure extends StatelessWidget {
+  const _FitFigure({required this.child});
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => ConstrainedBox(
+    constraints: const BoxConstraints(minWidth: 24, maxWidth: 160),
+    child: IntrinsicWidth(child: SizedBox(height: 28, child: child)),
+  );
+}
+
 class _DiscountToggle extends StatefulWidget {
   final CartProvider cart;
   final String currencySymbol;
@@ -37559,6 +38163,13 @@ class _DiscountToggleState extends State<_DiscountToggle> {
     // And on its figure: a box built again (the summary folded and opened,
     // or Settings closed) opened empty, and applying it wiped the discount.
     _ctrl.text = _figure(widget.cart.discountValue);
+    // Typing is done once the figure loses the cursor: the amount shows
+    // again (what was typed is already on the bill).
+    _focus.addListener(() {
+      if (!_focus.hasFocus && _showInput && mounted) {
+        setState(() => _showInput = false);
+      }
+    });
   }
 
   /// A discount figure as the box shows it: blank for none, no decimals for
@@ -37599,11 +38210,15 @@ class _DiscountToggleState extends State<_DiscountToggle> {
             : DiscountType.percent;
       });
       // A discount already on the bill is re-applied under the new kind, so
-      // the total can never disagree with the % / ₹ shown beside it. An
-      // unsubmitted figure in the field is left alone — it applies on Enter,
-      // exactly as it does today.
+      // the total can never disagree with the % / ₹ shown beside it. (The
+      // figure in the field is the bill's: it applies as it is typed.)
       if (widget.cart.discountValue > 0) {
-        widget.cart.applyDiscount(widget.cart.discountValue, _type);
+        // No more than the most for the new kind: a ₹ figure over 100
+        // becomes 100%, a % figure over the bill becomes the bill.
+        _capPercentText();
+        final v = widget.cart.discountValue;
+        final max = _maxFigure;
+        widget.cart.applyDiscount(v > max ? max : v, _type);
       }
       _focus.requestFocus();
       _ctrl.selection = TextSelection(
@@ -37624,6 +38239,7 @@ class _DiscountToggleState extends State<_DiscountToggle> {
   }
 
   void _onTypeBtn(DiscountType type) {
+    final switched = _type != type;
     setState(() {
       if (_type == type && _showInput) {
         // tapping active type again collapses
@@ -37633,7 +38249,43 @@ class _DiscountToggleState extends State<_DiscountToggle> {
         _showInput = true;
       }
     });
+    // The figure typed counts at once, so switching % / ₹ re-applies it
+    // under the new kind; the total never disagrees with what's shown.
+    if (switched && _ctrl.text.isNotEmpty) {
+      _capPercentText();
+      _applyTyped(_ctrl.text);
+    }
   }
+
+  /// A percent discount goes no higher than 100%: more took more off than
+  /// the bill and made the total negative.
+  static const double _maxPercent = 100;
+
+  /// The most the box takes: 100 in %, and in ₹ the bill's amount before
+  /// the discount (the totals already stop a ₹ discount there).
+  double get _maxFigure => _type == DiscountType.percent
+      ? _maxPercent
+      : widget.cart.subtotal;
+
+  /// Brings the figure in the box down to the most it can be after the
+  /// kind is switched (₹500 to %, or 80% to ₹ on a ₹50 bill).
+  void _capPercentText() {
+    final max = _maxFigure;
+    if ((double.tryParse(_ctrl.text) ?? 0) > max) _ctrl.text = _figure(max);
+  }
+
+  /// Typing past the most is refused: the box keeps what it had. So is a 0
+  /// as the first digit (05, 0): an empty figure already means none.
+  late final _percentLimit = TextInputFormatter.withFunction((old, next) {
+    if (next.text.startsWith('0')) return old;
+    final v = double.tryParse(next.text);
+    return v != null && v > _maxFigure ? old : next;
+  });
+
+  /// The discount applies as it is typed (no Apply button): each change of
+  /// the figure goes straight to the bill, and an empty box means none.
+  void _applyTyped(String text) =>
+      widget.cart.applyDiscount(double.tryParse(text) ?? 0, _type);
 
   void _apply() {
     final v = double.tryParse(_ctrl.text) ?? 0;
@@ -37643,99 +38295,94 @@ class _DiscountToggleState extends State<_DiscountToggle> {
 
   @override
   Widget build(BuildContext context) {
+    final percent = _type == DiscountType.percent;
+    final green = GoogleFonts.inter(
+      fontSize: 13,
+      color: AppColors.success,
+      fontWeight: FontWeight.w700,
+    );
     return Row(
-      mainAxisSize: MainAxisSize.min,
       children: [
-        // %/₹ toggle
-        Container(
-          height: 28,
-          padding: const EdgeInsets.all(2),
-          decoration: BoxDecoration(
-            color: AppColors.surfaceVariant,
-            borderRadius: BorderRadius.circular(6),
-            border: Border.all(color: AppColors.border),
+        // A pencil, as Round off has; tapped (or Ctrl+D), the % / ₹ switch
+        // shows in its place and the figure on the right is typed in. The
+        // switch is part of the figure's tap region, so switching kind while
+        // typing keeps the cursor in the figure.
+        if (_showInput)
+          TextFieldTapRegion(
+            child: Container(
+              height: 28,
+              padding: const EdgeInsets.all(2),
+              decoration: BoxDecoration(
+                color: AppColors.surfaceVariant,
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(color: AppColors.border),
+              ),
+              child: Row(
+                children: [
+                  _typeBtn('%', DiscountType.percent),
+                  _typeBtn(widget.currencySymbol, DiscountType.fixed),
+                ],
+              ),
+            ),
+          )
+        else
+          Tooltip(
+            message: 'Discount',
+            child: InkWell(
+              borderRadius: BorderRadius.circular(6),
+              onTap: openInput,
+              child: const Padding(
+                padding: EdgeInsets.all(4),
+                child: Icon(
+                  Icons.edit_outlined,
+                  size: 14,
+                  color: AppColors.textMuted,
+                ),
+              ),
+            ),
           ),
-          child: Row(
-            children: [
-              _typeBtn('%', DiscountType.percent),
-              _typeBtn(widget.currencySymbol, DiscountType.fixed),
-            ],
+        const Spacer(),
+        // The discount on the right, as it always showed: click it (or
+        // Ctrl+D) and it becomes the figure to type, in % or ₹ as picked.
+        if (_showInput)
+          _FitFigure(
+            child: TextField(
+              controller: _ctrl,
+              focusNode: _focus,
+              autofocus: true,
+              keyboardType: TextInputType.number,
+              inputFormatters: [
+                FilteringTextInputFormatter.allow(RegExp(r'[0-9.]')),
+                _percentLimit,
+              ],
+              style: green,
+              textAlign: TextAlign.right,
+              onChanged: _applyTyped,
+              // Enter: already applied; it just shows the amount again.
+              onSubmitted: (_) => _apply(),
+              // No box and no line: just the figure being typed, where the
+              // amount shows, with its cursor.
+              decoration: InputDecoration(
+                isDense: true,
+                hintText: '0',
+                hintStyle: green.copyWith(color: AppColors.textMuted),
+                prefixText: percent ? '-' : '-${widget.currencySymbol}',
+                prefixStyle: green,
+                suffixText: percent ? '%' : null,
+                suffixStyle: green,
+                contentPadding: const EdgeInsets.symmetric(vertical: 6),
+                border: InputBorder.none,
+                enabledBorder: InputBorder.none,
+                focusedBorder: InputBorder.none,
+              ),
+            ),
+          )
+        else
+          // A % discount's rate is in the label: DISCOUNT (10%).
+          Text(
+            '-${_moneyFmt(widget.currencySymbol, widget.cart.discountAmount)}',
+            style: green,
           ),
-        ),
-        // Animated input + apply button
-        AnimatedSize(
-          duration: const Duration(milliseconds: 200),
-          curve: Curves.easeInOut,
-          child: _showInput
-              ? Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const SizedBox(width: 6),
-                    SizedBox(
-                      width: 52,
-                      height: 28,
-                      child: TextField(
-                        controller: _ctrl,
-                        focusNode: _focus,
-                        autofocus: true,
-                        keyboardType: TextInputType.number,
-                        inputFormatters: [
-                          FilteringTextInputFormatter.allow(RegExp(r'[0-9.]')),
-                        ],
-                        style: GoogleFonts.inter(fontSize: 12),
-                        textAlign: TextAlign.center,
-                        onSubmitted: (_) => _apply(),
-                        decoration: InputDecoration(
-                          contentPadding: EdgeInsets.zero,
-                          border: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(6),
-                            borderSide: const BorderSide(
-                              color: AppColors.border,
-                            ),
-                          ),
-                          enabledBorder: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(6),
-                            borderSide: const BorderSide(
-                              color: AppColors.border,
-                            ),
-                          ),
-                          focusedBorder: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(6),
-                            borderSide: const BorderSide(
-                              color: AppColors.accentBlue,
-                              width: 1.5,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    GestureDetector(
-                      onTap: _apply,
-                      child: Container(
-                        height: 28,
-                        padding: const EdgeInsets.symmetric(horizontal: 10),
-                        decoration: BoxDecoration(
-                          color: AppColors.accentBlue,
-                          borderRadius: BorderRadius.circular(6),
-                        ),
-                        child: Center(
-                          child: Text(
-                            'APPLY',
-                            style: GoogleFonts.inter(
-                              fontSize: 10,
-                              fontWeight: FontWeight.w700,
-                              color: Colors.white,
-                              letterSpacing: 0.5,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                )
-              : const SizedBox.shrink(),
-        ),
       ],
     );
   }
@@ -38144,12 +38791,17 @@ class _PasscodeDialog extends StatefulWidget {
     required this.subtitle,
     required this.digits,
     required this.onCancel,
+    this.onForgot,
   });
 
   final String title;
   final String subtitle;
   final ValueNotifier<String> digits;
   final VoidCallback onCancel;
+
+  /// "Forgot passcode?" under the dots, where the passcode in use is asked
+  /// for; null where a new one is being chosen.
+  final VoidCallback? onForgot;
 
   @override
   State<_PasscodeDialog> createState() => _PasscodeDialogState();
@@ -38320,6 +38972,18 @@ class _PasscodeDialogState extends State<_PasscodeDialog> {
                     ),
                   ),
                   const SizedBox(height: 12),
+                  if (widget.onForgot != null)
+                    TextButton(
+                      onPressed: widget.onForgot,
+                      child: Text(
+                        'Forgot passcode?',
+                        style: GoogleFonts.inter(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          color: AppColors.accentBlue,
+                        ),
+                      ),
+                    ),
                   TextButton(
                     onPressed: widget.onCancel,
                     child: Text(

@@ -95,6 +95,7 @@ class LocalDbService {
     // Local-only table; added to existing installs by _healSchema.
     'dealers': {
       'gstin': "TEXT NOT NULL DEFAULT ''",
+      'address': "TEXT NOT NULL DEFAULT ''",
     },
     'purchases': {
       'dealer_gstin': "TEXT NOT NULL DEFAULT ''",
@@ -423,6 +424,7 @@ class LocalDbService {
       name TEXT NOT NULL,
       phone TEXT NOT NULL DEFAULT '',
       gstin TEXT NOT NULL DEFAULT '',
+      address TEXT NOT NULL DEFAULT '',
       notes TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL DEFAULT '',
       deleted INTEGER NOT NULL DEFAULT 0
@@ -2105,13 +2107,27 @@ class LocalDbService {
     DateTime to,
   ) async {
     final database = await db;
-    final f = from.toIso8601String().substring(0, 10);
-    final t = to.toIso8601String().substring(0, 10);
+    // Most bills keep their time in UTC ('…Z'), so the date written on them
+    // can be the day before the shop's own: a bill made at 1 AM in India is
+    // written as 7:30 PM the previous day, and on the 1st of a month it fell
+    // into the month before. A day either side is read, and the bills kept
+    // are the ones whose local date is in the range.
+    final f = from
+        .subtract(const Duration(days: 1))
+        .toIso8601String()
+        .substring(0, 10);
+    final t = to.add(const Duration(days: 1)).toIso8601String().substring(0, 10);
     final rows = await database.rawQuery(
       "SELECT * FROM transactions WHERE substr(created_at,1,10) >= ? AND substr(created_at,1,10) <= ? AND deleted = 0 ORDER BY created_at DESC",
       [f, t],
     );
-    return rows.map(TransactionRecord.fromMap).toList();
+    final first = DateTime(from.year, from.month, from.day);
+    final last = DateTime(to.year, to.month, to.day);
+    return rows.map(TransactionRecord.fromMap).where((tx) {
+      final local = tx.createdAt.toLocal();
+      final day = DateTime(local.year, local.month, local.day);
+      return !day.isBefore(first) && !day.isAfter(last);
+    }).toList();
   }
 
   static Future<List<TransactionRecord>> getUnsynced() async {
