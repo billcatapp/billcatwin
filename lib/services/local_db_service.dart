@@ -140,6 +140,9 @@ class LocalDbService {
       await db.execute(_quotationsTableSql);
     } catch (_) {}
     try {
+      await db.execute(_productUnitsTableSql);
+    } catch (_) {}
+    try {
       await db.execute(_recycleBinTableSql);
       await purgeExpiredBinEntries(db);
     } catch (_) {}
@@ -170,7 +173,7 @@ class LocalDbService {
   static Future<Database> _openVersioned(String dbPath, String userId) async {
     return openDatabase(
       join(dbPath, 'billcat_$userId.db'),
-      version: 24,
+      version: 25,
       // Hardening against "database is locked" (SQLITE_BUSY) when another
       // process briefly holds the file (leftover instance, antivirus scan):
       // WAL lets readers and writers coexist, and busy_timeout makes a write
@@ -410,6 +413,13 @@ class LocalDbService {
             await db.execute(_quotationsTableSql);
           } catch (_) {}
         }
+        if (oldVersion < 25) {
+          // Piece codes (Inventory → Print piece labels). A new table only,
+          // re-created by _healSchema if this is ever swallowed.
+          try {
+            await db.execute(_productUnitsTableSql);
+          } catch (_) {}
+        }
       },
       onCreate: (db, _) => _createTables(db),
     );
@@ -496,6 +506,20 @@ class LocalDbService {
       synced INTEGER NOT NULL DEFAULT 0,
       deleted INTEGER NOT NULL DEFAULT 0,
       rev INTEGER NOT NULL DEFAULT 0
+    )
+  ''';
+
+  /// Piece codes: one barcode per single piece of a product (Inventory →
+  /// Print piece labels). Rows are only ever added, never edited, so there
+  /// is no rev or deleted. Whether a piece is sold is read from the bills,
+  /// whose lines carry the codes they sold or took back.
+  static const String _productUnitsTableSql = '''
+    CREATE TABLE IF NOT EXISTS product_units (
+      code TEXT PRIMARY KEY,
+      product_id TEXT NOT NULL,
+      variant_id TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT '',
+      synced INTEGER NOT NULL DEFAULT 0
     )
   ''';
 
@@ -591,6 +615,7 @@ class LocalDbService {
     await db.execute(_purchasesTableSql);
     await db.execute(_recycleBinTableSql);
     await db.execute(_quotationsTableSql);
+    await db.execute(_productUnitsTableSql);
   }
 
   // ── Invoice ID ───────────────────────────────────────────────────────────
@@ -1449,7 +1474,10 @@ class LocalDbService {
     final rows = await database.rawQuery(
       "SELECT MAX(CAST(barcode_no AS INTEGER)) as m FROM ("
       "SELECT barcode_no FROM products WHERE $_ownBarcode "
-      "UNION ALL SELECT barcode_no FROM product_variants WHERE $_ownBarcode)",
+      "UNION ALL SELECT barcode_no FROM product_variants WHERE $_ownBarcode "
+      // Piece codes come from the same numbers.
+      "UNION ALL SELECT barcode_no FROM "
+      "(SELECT code AS barcode_no FROM product_units) WHERE $_ownBarcode)",
     );
     final maxVal = rows.first['m'];
     // EAN-13: 12-digit input (200 prefix + 9-digit sequence), library adds check digit
@@ -1526,6 +1554,163 @@ class LocalDbService {
         [next, row['id']],
       );
     }
+  }
+
+  // ── Piece codes ──────────────────────────────────────────────────────────
+
+  /// Hands out [count] new piece codes for a product ([variantId] '' for a
+  /// product without variants), from the same numbers as product barcodes
+  /// so no code is ever two things, and saves them to upload.
+  static Future<List<String>> createProductUnits(
+    String productId,
+    String variantId,
+    int count,
+  ) async {
+    final codes = <String>[];
+    if (count <= 0) return codes;
+    await _oneAtATime(() async {
+      final database = await db;
+      final first = int.parse(await getNextBarcodeNo());
+      final now = DateTime.now().toUtc().toIso8601String();
+      final batch = database.batch();
+      for (var n = first; n < first + count; n++) {
+        final code = n.toString().padLeft(12, '0');
+        codes.add(code);
+        batch.insert('product_units', {
+          'code': code,
+          'product_id': productId,
+          'variant_id': variantId,
+          'created_at': now,
+          'synced': 0,
+        }, conflictAlgorithm: ConflictAlgorithm.ignore);
+      }
+      batch.insert('settings', {
+        'key': _barcodeMarkKey,
+        'value': codes.last,
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+      await batch.commit(noResult: true);
+    });
+    return codes;
+  }
+
+  /// Every piece code on this PC: code → (product id, variant id or '').
+  static Future<Map<String, (String, String)>> getProductUnits() async {
+    final database = await db;
+    final rows = await database.query(
+      'product_units',
+      columns: ['code', 'product_id', 'variant_id'],
+    );
+    return {
+      for (final r in rows)
+        r['code'] as String: (
+          r['product_id'] as String,
+          (r['variant_id'] as String?) ?? '',
+        ),
+    };
+  }
+
+  /// Piece codes not uploaded yet.
+  static Future<List<Map<String, dynamic>>> getUnsyncedProductUnits() async {
+    final database = await db;
+    return database.query(
+      'product_units',
+      columns: ['code', 'product_id', 'variant_id'],
+      where: 'synced = 0',
+    );
+  }
+
+  static Future<void> markProductUnitsSynced(List<String> codes) async {
+    if (codes.isEmpty) return;
+    final database = await db;
+    final batch = database.batch();
+    for (final c in codes) {
+      batch.update(
+        'product_units',
+        {'synced': 1},
+        where: 'code = ?',
+        whereArgs: [c],
+      );
+    }
+    await batch.commit(noResult: true);
+  }
+
+  /// Piece codes from the cloud (other tills' labels). A code already here
+  /// is left as it is.
+  static Future<void> insertProductUnitsSynced(
+    List<Map<String, dynamic>> rows,
+  ) async {
+    if (rows.isEmpty) return;
+    final database = await db;
+    final batch = database.batch();
+    for (final r in rows) {
+      batch.insert('product_units', {
+        'code': r['code'].toString(),
+        'product_id': r['product_id'].toString(),
+        'variant_id': (r['variant_id'] ?? '').toString(),
+        'created_at': (r['created_at'] ?? '').toString(),
+        'synced': 1,
+      }, conflictAlgorithm: ConflictAlgorithm.ignore);
+    }
+    await batch.commit(noResult: true);
+  }
+
+  /// Settings key: the cloud time up to which piece codes have been pulled.
+  /// This PC's own; never synced.
+  static const _unitsPulledKey = 'product_units_pulled_at';
+
+  static Future<String?> getProductUnitsPulledAt() async {
+    final database = await db;
+    final rows = await database.query(
+      'settings',
+      columns: ['value'],
+      where: 'key = ?',
+      whereArgs: [_unitsPulledKey],
+    );
+    final v = rows.isEmpty ? '' : (rows.first['value'] ?? '').toString();
+    return v.isEmpty ? null : v;
+  }
+
+  static Future<void> setProductUnitsPulledAt(String at) async {
+    final database = await db;
+    await database.insert('settings', {
+      'key': _unitsPulledKey,
+      'value': at,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  /// Bills (not deleted) whose lines carry the piece [code], newest first.
+  static Future<List<TransactionRecord>> getTransactionsWithUnit(
+    String code,
+  ) async {
+    final database = await db;
+    final rows = await database.query(
+      'transactions',
+      where: 'items LIKE ? AND deleted = 0',
+      whereArgs: ['%"$code"%'],
+      orderBy: 'created_at DESC',
+    );
+    return rows
+        .map(TransactionRecord.fromMap)
+        .where((t) => t.items.any((i) => i.unitCodes.contains(code)))
+        .toList()
+      // By time, not text: bills keep it both in UTC and in local time.
+      ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+  }
+
+  /// Bills (not deleted) with a line for [productId] carrying piece codes,
+  /// oldest first.
+  static Future<List<TransactionRecord>> getTransactionsWithProductUnits(
+    String productId,
+  ) async {
+    final database = await db;
+    final rows = await database.query(
+      'transactions',
+      where: 'items LIKE ? AND items LIKE ? AND deleted = 0',
+      whereArgs: ['%"productId":"$productId"%', '%"unitCodes"%'],
+      orderBy: 'created_at ASC',
+    );
+    return rows.map(TransactionRecord.fromMap).toList()
+      ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
   }
 
   static Future<void> deleteProduct(String id) async {

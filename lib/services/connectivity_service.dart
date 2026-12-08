@@ -868,6 +868,41 @@ class ConnectivityService extends ChangeNotifier {
       } catch (e) {
         debugPrint('Quotation sync error: $e');
       }
+
+      // ── Push piece codes ─────────────────────────────────────────────────
+      // Only ever added, never changed, so a code the cloud already has is
+      // left as it is. Until add_product_units.sql has been run on the
+      // project this just fails here, and the codes wait locally.
+      if (_staleUser(userId)) return;
+      try {
+        final units = await LocalDbService.getUnsyncedProductUnits();
+        for (var i = 0; i < units.length; i += 500) {
+          final part = units.skip(i).take(500).toList();
+          await client
+              .from('product_units')
+              .upsert(
+                [
+                  for (final u in part)
+                    {
+                      'user_id': userId,
+                      'code': u['code'],
+                      'product_id': u['product_id'],
+                      'variant_id': u['variant_id'] ?? '',
+                    },
+                ],
+                onConflict: 'user_id,code',
+                ignoreDuplicates: true,
+              );
+          await LocalDbService.markProductUnitsSynced([
+            for (final u in part) u['code'] as String,
+          ]);
+        }
+        if (units.isNotEmpty) {
+          debugPrint('PUSH: piece codes ok (${units.length} rows)');
+        }
+      } catch (e) {
+        debugPrint('Piece code sync error: $e');
+      }
     } finally {
       _isSyncing = false;
       notifyListeners();
@@ -877,6 +912,40 @@ class ConnectivityService extends ChangeNotifier {
   // ── Pull: full refresh from the cloud (startup / reconnect / safety net) ──
 
   Future<void> pullFromCloud() => _serial(_pullFromCloudInner);
+
+  /// Every row of [table] belonging to [userId].
+  ///
+  /// The server returns at most 1,000 rows to one request (Supabase's max
+  /// rows), with no error. Asking once used to drop the rest silently, and
+  /// the reconcile after the pull then deleted them from this PC as if
+  /// another device had deleted them: products vanished from Inventory (and
+  /// their barcodes said "No product found"), and bills went missing. The
+  /// server picks no fixed order either, so a different set went each time.
+  ///
+  /// So the rows come in pages, in [key] order, each asking for what comes
+  /// after the last row of the one before. That cannot skip a row when
+  /// another till adds or deletes one meanwhile, as counting by position
+  /// could. The list is only complete, and only then returned, once a page
+  /// comes back empty; that holds whatever the server's limit is set to.
+  Future<List<Map<String, dynamic>>> _selectAll(
+    SupabaseClient client,
+    String table,
+    String userId, {
+    String key = 'id',
+  }) async {
+    const page = 1000;
+    final all = <Map<String, dynamic>>[];
+    String? after;
+    while (true) {
+      var query = client.from(table).select().eq('user_id', userId);
+      if (after != null) query = query.gt(key, after);
+      final rows = await query.order(key, ascending: true).limit(page);
+      if (rows.isEmpty) break;
+      all.addAll(rows.map((r) => Map<String, dynamic>.from(r)));
+      after = rows.last[key].toString();
+    }
+    return all;
+  }
 
   Future<void> _pullFromCloudInner() async {
     final userId = Supabase.instance.client.auth.currentUser?.id;
@@ -891,10 +960,7 @@ class ConnectivityService extends ChangeNotifier {
     try {
       try {
         if (_staleUser(userId)) return;
-        final rows = await client
-            .from('products')
-            .select()
-            .eq('user_id', userId);
+        final rows = await _selectAll(client, 'products', userId);
         final products = (rows as List)
             .map((r) => _productFromRow(Map<String, dynamic>.from(r as Map)))
             .toList();
@@ -912,10 +978,7 @@ class ConnectivityService extends ChangeNotifier {
 
       try {
         if (_staleUser(userId)) return;
-        final rows = await client
-            .from('product_variants')
-            .select()
-            .eq('user_id', userId);
+        final rows = await _selectAll(client, 'product_variants', userId);
         final variants = (rows as List)
             .map((r) => _variantFromRow(Map<String, dynamic>.from(r as Map)))
             .toList();
@@ -935,10 +998,7 @@ class ConnectivityService extends ChangeNotifier {
 
       try {
         if (_staleUser(userId)) return;
-        final rows = await client
-            .from('transactions')
-            .select()
-            .eq('user_id', userId);
+        final rows = await _selectAll(client, 'transactions', userId);
         final txs = (rows as List)
             .map((r) => _txFromRow(Map<String, dynamic>.from(r as Map)))
             .toList();
@@ -955,10 +1015,7 @@ class ConnectivityService extends ChangeNotifier {
 
       try {
         if (_staleUser(userId)) return;
-        final rows = await client
-            .from('purchases')
-            .select()
-            .eq('user_id', userId);
+        final rows = await _selectAll(client, 'purchases', userId);
         final purchases = (rows as List)
             .map((r) => _purchaseFromRow(Map<String, dynamic>.from(r as Map)))
             .toList();
@@ -977,10 +1034,7 @@ class ConnectivityService extends ChangeNotifier {
 
       try {
         if (_staleUser(userId)) return;
-        final rows = await client
-            .from('customers')
-            .select()
-            .eq('user_id', userId);
+        final rows = await _selectAll(client, 'customers', userId);
         final customers = (rows as List)
             .map((r) => _customerFromRow(Map<String, dynamic>.from(r as Map)))
             .toList();
@@ -1002,6 +1056,8 @@ class ConnectivityService extends ChangeNotifier {
       await _pullSettings(client, userId);
       if (_staleUser(userId)) return;
       await _pullQuotations(client, userId);
+      if (_staleUser(userId)) return;
+      await _pullProductUnits(client, userId);
     } finally {
       _pullInFlight = false;
       _liveIdsDuringPull.clear();
@@ -1025,10 +1081,7 @@ class ConnectivityService extends ChangeNotifier {
   Future<void> _pullQuotations(SupabaseClient client, String userId) async {
     try {
       if (_staleUser(userId)) return;
-      final rows = await client
-          .from('quotations')
-          .select()
-          .eq('user_id', userId);
+      final rows = await _selectAll(client, 'quotations', userId);
       final quotations = (rows as List)
           .map((r) => Quotation.fromMap(Map<String, dynamic>.from(r as Map)))
           .toList();
@@ -1046,12 +1099,62 @@ class ConnectivityService extends ChangeNotifier {
     }
   }
 
+  /// Piece codes other tills printed. Rows are only ever added, so each pull
+  /// asks just for those added since the last one (with 10 minutes' overlap,
+  /// for a row stamped a moment before it was saved), in code order and in
+  /// pages like [_selectAll]. Nothing here is ever deleted.
+  Future<void> _pullProductUnits(SupabaseClient client, String userId) async {
+    try {
+      if (_staleUser(userId)) return;
+      final since = await LocalDbService.getProductUnitsPulledAt();
+      final rows = <Map<String, dynamic>>[];
+      DateTime? newest;
+      String? after;
+      while (true) {
+        var query = client
+            .from('product_units')
+            .select('code,product_id,variant_id,created_at')
+            .eq('user_id', userId);
+        if (since != null) query = query.gte('created_at', since);
+        if (after != null) query = query.gt('code', after);
+        final page = await query.order('code', ascending: true).limit(1000);
+        if (page.isEmpty) break;
+        for (final r in page) {
+          final row = Map<String, dynamic>.from(r);
+          rows.add(row);
+          final at = DateTime.tryParse((row['created_at'] ?? '').toString());
+          if (at != null && (newest == null || at.isAfter(newest))) {
+            newest = at;
+          }
+        }
+        after = page.last['code'].toString();
+      }
+      if (_staleUser(userId)) return;
+      await LocalDbService.insertProductUnitsSynced(rows);
+      if (newest != null) {
+        await LocalDbService.setProductUnitsPulledAt(
+          newest
+              .toUtc()
+              .subtract(const Duration(minutes: 10))
+              .toIso8601String(),
+        );
+      }
+      debugPrint('PULL: piece codes ok (${rows.length} rows)');
+    } catch (e) {
+      // Expected until add_product_units.sql has been run on the project.
+      debugPrint('PULL: piece codes FAILED: $e');
+    }
+  }
+
   Future<void> _pullCategories(SupabaseClient client, String userId) async {
     try {
-      final rows = await client
-          .from('user_categories')
-          .select()
-          .eq('user_id', userId);
+      // Paged by name: a category row is known by its name.
+      final rows = await _selectAll(
+        client,
+        'user_categories',
+        userId,
+        key: 'name',
+      );
       final cats = (rows as List).map((r) => r['name'] as String).toList();
       if (_staleUser(userId)) return;
       await LocalDbService.insertCategoriesSynced(cats);

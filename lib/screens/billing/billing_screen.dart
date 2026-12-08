@@ -1,7 +1,7 @@
 ﻿import 'dart:async';
 import 'dart:convert' show jsonEncode, jsonDecode, utf8;
 import 'dart:io';
-import 'dart:math' show max;
+import 'dart:math' show max, min;
 import 'dart:typed_data';
 import 'package:archive/archive.dart';
 import 'package:file_picker/file_picker.dart';
@@ -248,6 +248,13 @@ class BillingScreen extends StatefulWidget {
 class _BillingScreenState extends State<BillingScreen> {
   List<Product> _products = List.from(_defaultProducts);
   Map<String, List<ProductVariant>> _variantsByProduct = {};
+
+  /// Piece codes (Inventory → Print piece labels): code → (product id,
+  /// variant id or ''). Loaded with the products.
+  Map<String, (String, String)> _unitsByCode = {};
+
+  /// Products (and variants, as 'product::variant') that have piece codes.
+  Set<String> _pieceTrackedKeys = {};
   // Product whose variants are currently expanded inline in the billing grid.
   String? _expandedVariantProductId;
   String _selectedCategory = 'All';
@@ -1399,8 +1406,89 @@ class _BillingScreenState extends State<BillingScreen> {
     }
   }
 
+  /// The piece a scanned code belongs to (Inventory → Print piece labels):
+  /// its product, variant (null for none) and the piece code as stored.
+  /// Matched the way product barcodes are, so the label's EAN-13 check
+  /// digit (or a UPC-A read) is understood. Null for any other code, and
+  /// for a piece of a product since deleted.
+  (Product, ProductVariant?, String)? _pieceFor(String raw) {
+    final scanned = raw.trim();
+    if (_unitsByCode.isEmpty || scanned.isEmpty) return null;
+    final candidates = <String>{
+      scanned,
+      if (scanned.length == 13) scanned.substring(0, 12),
+      if (scanned.length == 12) '0${scanned.substring(0, 11)}',
+    };
+    for (final code in candidates) {
+      final unit = _unitsByCode[code];
+      if (unit == null || !_barcodeMatches(code, scanned)) continue;
+      final p = _products.cast<Product?>().firstWhere(
+        (p) => p!.id == unit.$1,
+        orElse: () => null,
+      );
+      if (p == null) return null;
+      if (unit.$2.isEmpty) return (p, null, code);
+      final vs = _variantsByProduct[p.id] ?? const <ProductVariant>[];
+      final i = vs.indexWhere((v) => v.id == unit.$2);
+      return i < 0 ? null : (p, vs[i], code);
+    }
+    return null;
+  }
+
+  /// A scanned piece goes into the cart: its product (or variant) one more,
+  /// with the piece code kept on the line so the bill records it. The same
+  /// piece twice is refused. A piece the bills say is already sold is added
+  /// all the same, with a warning. False when the code is not a piece.
+  bool _addPieceToCart(String raw) {
+    final piece = _pieceFor(raw);
+    if (piece == null) return false;
+    final (product, variant, code) = piece;
+    final cart = context.read<CartProvider>();
+    final name = variant == null
+        ? product.name
+        : '${product.name} (${variant.label})';
+    if (cart.items.any((i) => i.billedUnitCodes.contains(code))) {
+      _showToast('This piece of $name is already in the bill', isError: true);
+      return true;
+    }
+    if (variant != null) {
+      cart.addVariant(product, variant);
+    } else {
+      cart.addProduct(product);
+    }
+    final key = variant == null ? product.id : '${product.id}::${variant.id}';
+    final line = cart.items.firstWhere((i) => i.lineKey == key);
+    // A code beyond the line's quantity (left from pieces taken off) would
+    // be billed in this one's place.
+    line.unitCodes
+      ..removeRange(
+        min(line.unitCodes.length, max(0, line.quantity - 1)),
+        line.unitCodes.length,
+      )
+      ..add(code);
+    _showToast('$name added to cart');
+    _warnIfPieceSold(code, name);
+    return true;
+  }
+
+  /// Says so when the bills show the piece [code] as sold and not returned
+  /// (on a bill other than the one being edited).
+  Future<void> _warnIfPieceSold(String code, String name) async {
+    final bills = await LocalDbService.getTransactionsWithUnit(code);
+    if (!mounted || bills.isEmpty) return;
+    final last = bills.first;
+    if (last.id == _editingBill?.id) return;
+    final line = last.items.firstWhere((i) => i.unitCodes.contains(code));
+    if (line.quantity <= 0) return;
+    _showToast(
+      'This piece of $name was already sold on ${last.displayInvoice}',
+      isError: true,
+    );
+  }
+
   /// Whether a scanned code belongs to a product or variant in this shop.
   bool _hasScanMatch(String code) =>
+      _pieceFor(code) != null ||
       _matchVariantByCode(code) != null ||
       _products.any(
         (p) =>
@@ -1425,10 +1513,38 @@ class _BillingScreenState extends State<BillingScreen> {
   bool _looksLikeCode(String s) =>
       s.length >= 6 && RegExp(r'^[0-9A-Za-z\-]+$').hasMatch(s);
 
+  /// The last code scanned or entered, and when, for [_repeatScan].
+  String _lastScanCode = '';
+  DateTime _lastScanCodeAt = DateTime.fromMillisecondsSinceEpoch(0);
+
+  /// The same code again within 2 seconds of the last: the scanner read
+  /// the label twice, or the item passed under it again by accident. It is
+  /// ignored (and the time not restarted), so a second one needs a fresh
+  /// scan after the 2 seconds. A different code always goes through.
+  bool _repeatScan(String code) {
+    final now = DateTime.now();
+    if (code.toLowerCase() == _lastScanCode.toLowerCase() &&
+        now.difference(_lastScanCodeAt) < const Duration(seconds: 2)) {
+      return true;
+    }
+    _lastScanCode = code;
+    _lastScanCodeAt = now;
+    return false;
+  }
+
   void _addScannedCodeToCart(String code) {
     if (!mounted) return;
     final query = code.trim();
     final cart = context.read<CartProvider>();
+
+    if (_repeatScan(query)) {
+      _afterScanAdd(query);
+      return;
+    }
+    if (_addPieceToCart(query)) {
+      _afterScanAdd(query);
+      return;
+    }
 
     if (_codeOnSeveralProducts(query)) {
       _afterScanAdd(query);
@@ -1561,9 +1677,15 @@ class _BillingScreenState extends State<BillingScreen> {
     final savedCats = await LocalDbService.getCategories();
     final variantsByProduct =
         await LocalDbService.getVariantsGroupedByProduct();
+    final units = await LocalDbService.getProductUnits();
     if (mounted)
       setState(() {
         _products = local;
+        _unitsByCode = units;
+        _pieceTrackedKeys = {
+          for (final u in units.values)
+            u.$2.isEmpty ? u.$1 : '${u.$1}::${u.$2}',
+        };
         _variantsByProduct = variantsByProduct;
         final seen = <String>{};
         // Merge: categories from DB table + categories from products
@@ -2677,6 +2799,25 @@ class _BillingScreenState extends State<BillingScreen> {
                             _searchFocus.requestFocus();
                             return;
                           }
+                          // The same code again within 2 seconds is a
+                          // double scan: ignored, box cleared.
+                          if (_looksLikeCode(query) && _repeatScan(query)) {
+                            setState(() {
+                              _searchQuery = '';
+                              _searchController.clear();
+                            });
+                            _searchFocus.requestFocus();
+                            return;
+                          }
+                          // A piece label: that piece, recorded on the bill.
+                          if (_addPieceToCart(query)) {
+                            setState(() {
+                              _searchQuery = '';
+                              _searchController.clear();
+                            });
+                            _searchFocus.requestFocus();
+                            return;
+                          }
                           // A code two products share adds neither.
                           if (_codeOnSeveralProducts(query)) {
                             _searchFocus.requestFocus();
@@ -3441,7 +3582,9 @@ class _BillingScreenState extends State<BillingScreen> {
             // Cart items
             Expanded(
               child: (cart.items.isEmpty && !_addingCustomProduct)
-                  ? Center(
+                  ? _clearedLines != null
+                        ? _clearingLines(cart)
+                        : Center(
                       child: FittedBox(
                         fit: BoxFit.scaleDown,
                         child: Column(
@@ -3529,6 +3672,9 @@ class _BillingScreenState extends State<BillingScreen> {
                           cart: cart,
                           currencySymbol: _currencySymbol,
                           taxLabel: _taxLabel,
+                          pieceTracked: _pieceTrackedKeys.contains(
+                            cart.items[i].lineKey,
+                          ),
                         );
                       },
                     ),
@@ -4173,19 +4319,26 @@ class _BillingScreenState extends State<BillingScreen> {
                     ),
                   ),
                   const SizedBox(height: 2),
-                  // Each digit rolls to its new value as items, discounts
-                  // or round off change the total. Only the figure moves:
-                  // the bill's total itself is unchanged.
-                  _RollingFigure(
-                    text: _fmt(cart.total),
-                    style: GoogleFonts.manrope(
-                      fontSize: 28,
-                      fontWeight: FontWeight.w900,
-                      color: AppColors.primary,
-                      letterSpacing: -1,
-                      // Digits of one width, so the figure doesn't jitter
-                      // sideways while it rolls.
-                      fontFeatures: const [FontFeature.tabularFigures()],
+                  // Counts smoothly from the last total to the new one as
+                  // items, discounts or round off change it. Only the figure
+                  // moves: the bill's total itself is unchanged.
+                  TweenAnimationBuilder<double>(
+                    tween: Tween<double>(end: cart.total),
+                    duration: const Duration(milliseconds: 800),
+                    curve: Curves.easeOutQuart,
+                    builder: (context, shown, _) => Text(
+                      // Whole rupees while it counts, so the paise don't
+                      // flicker; the exact figure once it lands.
+                      _fmt(shown == cart.total ? shown : shown.roundToDouble()),
+                      style: GoogleFonts.manrope(
+                        fontSize: 28,
+                        fontWeight: FontWeight.w900,
+                        color: AppColors.primary,
+                        letterSpacing: -1,
+                        // Digits of one width, so the figure doesn't jitter
+                        // sideways while it counts.
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
                     ),
                   ),
                 ],
@@ -5041,6 +5194,21 @@ class _BillingScreenState extends State<BillingScreen> {
                           // Ends a pushed bill's edit on purpose: no "no
                           // items left" question.
                           _endingEdit = true;
+                          // The lines sweep out after the cart is already
+                          // empty ([_clearingLines]): nothing cleared can be
+                          // billed while they go.
+                          if (cart.items.isNotEmpty) {
+                            _clearedLines = List.of(cart.items);
+                            final round = ++_clearRound;
+                            Future.delayed(
+                              const Duration(milliseconds: 650),
+                              () {
+                                if (mounted && round == _clearRound) {
+                                  setState(() => _clearedLines = null);
+                                }
+                              },
+                            );
+                          }
                           cart.clearCart();
                           _endingEdit = false;
                           _pendingInvoiceNumber = null;
@@ -13839,6 +14007,61 @@ class _BillingScreenState extends State<BillingScreen> {
   /// over it instead of as a new bill.
   TransactionRecord? _editingBill;
 
+  /// The lines CLEAR BILL just took off, shown sweeping out one after
+  /// another over the empty cart; null once they have gone.
+  List<CartItem>? _clearedLines;
+  int _clearRound = 0;
+
+  Widget _clearingLines(CartProvider cart) {
+    final lines = _clearedLines!;
+    final n = lines.length;
+    // Each line takes 260ms, starting a little after the one above it; the
+    // whole sweep stays under half a second however long the bill was.
+    const each = 260;
+    final stagger = n <= 1 ? 0 : (260 ~/ (n - 1)).clamp(0, 45);
+    return IgnorePointer(
+      child: ListView(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        physics: const NeverScrollableScrollPhysics(),
+        children: [
+          for (var i = 0; i < n; i++) ...[
+            if (i > 0)
+              const Divider(
+                height: 1,
+                thickness: 0.5,
+                color: AppColors.border,
+                indent: 8,
+                endIndent: 8,
+              ),
+            TweenAnimationBuilder<double>(
+              tween: Tween<double>(begin: 0, end: 1),
+              duration: Duration(milliseconds: each + i * stagger),
+              curve: Interval(
+                i * stagger / (each + i * stagger),
+                1,
+                curve: Curves.easeInCubic,
+              ),
+              builder: (context, t, row) => Opacity(
+                opacity: 1 - t,
+                child: Transform.translate(
+                  offset: Offset(80 * t, 0),
+                  child: row,
+                ),
+              ),
+              child: _CartRow(
+                item: lines[i],
+                cart: cart,
+                currencySymbol: _currencySymbol,
+                taxLabel: _taxLabel,
+                animateIn: false,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   /// Set while CLEAR BILL, Cancel edit or a save empties the cart on purpose,
   /// so [_onCartChanged] ends an edit then instead of asking about it.
   bool _endingEdit = false;
@@ -14146,7 +14369,9 @@ class _BillingScreenState extends State<BillingScreen> {
               );
       }
       lines.add(
-        CartItem(product: product, variant: variant, quantity: i.quantity),
+        CartItem(product: product, variant: variant, quantity: i.quantity)
+          // The pieces it sold stay on it; any taken off are free again.
+          ..unitCodes.addAll(i.unitCodes),
       );
     }
     // An unchanged edit must save back the tax the bill was saved with. The
@@ -14276,6 +14501,9 @@ class _BillingScreenState extends State<BillingScreen> {
     // The id to save it under (Return/Exchange keeps one for the E-BILL
     // link); a new one when not given.
     String? id,
+    // Piece codes coming back, per line index (Inventory → Print piece
+    // labels), so those pieces read as back in stock.
+    Map<int, List<String>> codesByIndex = const {},
   }) {
     final origSub = original.subtotal;
     final discountFactor = origSub > 0
@@ -14333,6 +14561,7 @@ class _BillingScreenState extends State<BillingScreen> {
           variantId: line.variantId,
           variantLabel: line.variantLabel,
           taxPercent: line.taxPercent,
+          unitCodes: (codesByIndex[i] ?? const <String>[]).take(qty).toList(),
         ),
       );
     }
@@ -14393,6 +14622,7 @@ class _BillingScreenState extends State<BillingScreen> {
           variantId: a.variant?.id,
           variantLabel: a.variant?.label,
           taxPercent: rate,
+          unitCodes: a.unitCodes.take(a.qty).toList(),
         ),
       );
     }
@@ -14496,6 +14726,65 @@ class _BillingScreenState extends State<BillingScreen> {
     var addQuery = '';
     var payMethod = 'cash';
     var busy = false;
+    // The item scanned at the bill list: only bills that sold it (and still
+    // have it to return) are listed, and the one picked opens with it ticked.
+    ({String productId, String? variantId, String name})? scannedItem;
+    final billSearchCtrl = TextEditingController();
+    // Line index -> piece codes scanned to come back on it.
+    var returnCodes = <int, List<String>>{};
+
+    /// Where the bills leave the piece [code]: the newest bill whose lines
+    /// carry it, the line, and whether that line sold it (rather than took
+    /// it back). Null when no bill has it: never sold.
+    ({TransactionRecord bill, int line, bool sold})? pieceState(
+      String code,
+      List<TransactionRecord> from,
+    ) {
+      TransactionRecord? last;
+      var at = -1;
+      for (final t in from) {
+        final i = t.items.indexWhere((l) => l.unitCodes.contains(code));
+        if (i >= 0 && (last == null || t.createdAt.isAfter(last.createdAt))) {
+          last = t;
+          at = i;
+        }
+      }
+      if (last == null) return null;
+      return (bill: last, line: at, sold: last.items[at].quantity > 0);
+    }
+
+    /// The piece codes a return of [qty] (per line of [bill]) takes back:
+    /// the ones scanned, and, where a line goes back in full, the rest of
+    /// its pieces no earlier return took back.
+    Map<int, List<String>> codesFor(
+      TransactionRecord bill,
+      Map<int, int> qty,
+      Map<int, int> caps,
+      List<TransactionRecord> from,
+    ) {
+      final ref = _reversalBaseRef(bill);
+      final back = {
+        for (final r in from)
+          if (r.returnOfInvoice == ref)
+            for (final l in r.items) ...l.unitCodes,
+      };
+      final out = <int, List<String>>{};
+      for (final e in qty.entries) {
+        final line = bill.items[e.key];
+        if (line.unitCodes.isEmpty) continue;
+        final codes = [
+          for (final c in returnCodes[e.key] ?? const <String>[])
+            if (line.unitCodes.contains(c) && !back.contains(c)) c,
+        ];
+        if (e.value >= (caps[e.key] ?? 0)) {
+          for (final c in line.unitCodes) {
+            if (!back.contains(c) && !codes.contains(c)) codes.add(c);
+          }
+        }
+        if (codes.isNotEmpty) out[e.key] = codes.take(e.value).toList();
+      }
+      return out;
+    }
 
     await showDialog(
       context: context,
@@ -14521,6 +14810,7 @@ class _BillingScreenState extends State<BillingScreen> {
               paymentMethod: payMethod,
               exchange: isExchange(),
               id: reversalId,
+              codesByIndex: codesFor(bill, q, cap, all),
             );
           }
 
@@ -14565,13 +14855,42 @@ class _BillingScreenState extends State<BillingScreen> {
             return caps;
           }
 
-          void selectBill(TransactionRecord t) {
+          bool isScannedLine(TransactionItem l) {
+            final s = scannedItem;
+            return s != null &&
+                l.productId == s.productId &&
+                (s.variantId == null || l.variantId == s.variantId);
+          }
+
+          void selectBill(
+            TransactionRecord t, {
+            ({int line, String code})? piece,
+          }) {
             final caps = perLineCaps(t, _alreadyReturned(t, all));
             setLocal(() {
               picked = t;
               cap = caps;
               mode = {};
               qtySel = {};
+              returnCodes = {};
+              if (piece != null) {
+                // Opened from a piece label: its own line, that one piece.
+                if ((caps[piece.line] ?? 0) > 0) {
+                  mode[piece.line] = 'return';
+                  qtySel[piece.line] = 1;
+                  returnCodes[piece.line] = [piece.code];
+                }
+              } else {
+                // Opened from a scan: that item is ticked to come back, one
+                // piece; the cashier can change it like any other line.
+                for (var i = 0; i < t.items.length; i++) {
+                  if (isScannedLine(t.items[i]) && (caps[i] ?? 0) > 0) {
+                    mode[i] = 'return';
+                    qtySel[i] = 1;
+                    break;
+                  }
+                }
+              }
               adds.clear();
               payMethod = const {
                 'cash': 'cash',
@@ -14596,6 +14915,99 @@ class _BillingScreenState extends State<BillingScreen> {
             });
           }
 
+          /// A piece label scanned with a bill open. A piece this bill sold is
+          /// ticked to come back (one more on its line); a piece in stock is
+          /// handed out as an exchange item; a piece sold on another bill is
+          /// refused.
+          bool scanPiece(
+            String code,
+            (Product, ProductVariant?, String) piece,
+          ) {
+            final (p, v, unit) = piece;
+            final name = v == null ? p.name : '${p.name} (${v.label})';
+            // The burst's first key slipped into the bar; take it back out.
+            final typed = addCtrl.text;
+            if (typed.isNotEmpty && typed.endsWith(code[0])) {
+              addCtrl.text = typed.substring(0, typed.length - 1);
+              addCtrl.selection = TextSelection.collapsed(
+                offset: addCtrl.text.length,
+              );
+            }
+            final bill = picked!;
+            final st = pieceState(unit, all);
+            if (st != null && st.sold && st.bill.id == bill.id) {
+              final i = st.line;
+              final codes = returnCodes[i] ?? <String>[];
+              final capI = cap[i] ?? 0;
+              if (codes.contains(unit)) {
+                setLocal(() => addQuery = addCtrl.text);
+                _showToast('This piece of $name is already coming back');
+                return true;
+              }
+              final ticked = mode.containsKey(i)
+                  ? (qtySel[i] ?? capI).clamp(0, capI)
+                  : 0;
+              if (capI <= 0 || codes.length >= capI) {
+                setLocal(() => addQuery = addCtrl.text);
+                _showToast(
+                  'Every $name on ${bill.displayInvoice} is already '
+                  'coming back or returned',
+                  isError: true,
+                );
+                return true;
+              }
+              setLocal(() {
+                mode[i] = mode[i] ?? 'return';
+                qtySel[i] = max(ticked, codes.length + 1).clamp(1, capI);
+                returnCodes[i] = [...codes, unit];
+                addQuery = addCtrl.text;
+              });
+              _showToast('$name ticked to come back');
+              return true;
+            }
+            if (st != null && st.sold) {
+              setLocal(() => addQuery = addCtrl.text);
+              _showToast(
+                'This piece of $name was sold on ${st.bill.displayInvoice}, '
+                'not on this bill',
+                isError: true,
+              );
+              return true;
+            }
+            // In stock: handed out in exchange, recorded on the new sale.
+            if (adds.any((a) => a.unitCodes.contains(unit))) {
+              setLocal(() => addQuery = addCtrl.text);
+              _showToast('This piece of $name is already added');
+              return true;
+            }
+            final hit = _ExchangeAdd(product: p, variant: v);
+            final at = adds.indexWhere((e) => e.key == hit.key);
+            final had = at < 0 ? 0 : adds[at].qty;
+            if (hit.stock <= had) {
+              setLocal(() => addQuery = addCtrl.text);
+              _showToast('$name is out of stock', isError: true);
+              return true;
+            }
+            setLocal(() {
+              final line = at < 0 ? hit : adds[at];
+              if (at < 0) {
+                adds.add(hit);
+              } else {
+                line.qty++;
+              }
+              // A code beyond the quantity would be recorded in its place.
+              line.unitCodes
+                ..removeRange(
+                  min(line.unitCodes.length, line.qty - 1),
+                  line.unitCodes.length,
+                )
+                ..add(unit);
+              addQuery = addCtrl.text;
+            });
+            _showToast('$name added');
+            return true;
+          }
+
           /// A scanner burst, caught in the background by [_scanStep]:
           /// the product is added once and the search bar keeps only what was
           /// typed by hand. Scanning an item already added does not raise its
@@ -14603,6 +15015,8 @@ class _BillingScreenState extends State<BillingScreen> {
           /// back (returns false), so it shows in the bar and its Enter says
           /// "No product found".
           bool scanAdd(String code) {
+            final piece = _pieceFor(code);
+            if (piece != null) return scanPiece(code, piece);
             final hit = _scanMatch(code);
             if (hit == null) return false;
             // The burst's first key slipped into the bar before it could be
@@ -14633,9 +15047,117 @@ class _BillingScreenState extends State<BillingScreen> {
             return true;
           }
 
-          // Scans go to this dialog only once a bill is open in it; while
-          // bills are still being picked, keys behave normally.
-          _dialogScanSink = picked == null || busy ? null : scanAdd;
+          /// The item a code belongs to: a variant, or a product (with a
+          /// product-level code on a product with variants matching any of
+          /// its variants on a bill).
+          ({String productId, String? variantId, String name})? itemFor(
+            String raw,
+          ) {
+            final code = raw.trim();
+            if (code.isEmpty) return null;
+            final hit = _scanMatch(code);
+            if (hit != null) {
+              return (
+                productId: hit.product.id,
+                variantId: hit.variant?.id,
+                name: hit.name,
+              );
+            }
+            for (final p in _products) {
+              if (_barcodeMatches(p.barcodeNo, code) ||
+                  (p.sku.isNotEmpty &&
+                      p.sku.toLowerCase() == code.toLowerCase())) {
+                return (productId: p.id, variantId: null, name: p.name);
+              }
+            }
+            return null;
+          }
+
+          /// Sales that sold [item] and still have some of it to return,
+          /// newest first.
+          List<TransactionRecord> billsSelling(
+            ({String productId, String? variantId, String name}) item,
+          ) {
+            bool sold(TransactionItem l) =>
+                l.productId == item.productId &&
+                (item.variantId == null || l.variantId == item.variantId) &&
+                l.quantity > 0;
+            final out = <TransactionRecord>[];
+            for (final t in sales) {
+              if (t.isReturn || !t.items.any(sold)) continue;
+              final caps = perLineCaps(t, _alreadyReturned(t, all));
+              var left = false;
+              for (var i = 0; i < t.items.length; i++) {
+                if (sold(t.items[i]) && (caps[i] ?? 0) > 0) left = true;
+              }
+              if (left) out.add(t);
+            }
+            out.sort((a, b) => b.createdAt.compareTo(a.createdAt));
+            return out;
+          }
+
+          /// A barcode scanned (or typed and entered) at the bill list: the
+          /// bill that sold it opens; several, and the list shows just them.
+          /// An unknown code is handed back to the search bar.
+          bool scanBill(String code) {
+            // A piece label: the exact bill that sold this piece.
+            final piece = _pieceFor(code);
+            if (piece != null) {
+              final (p, v, unit) = piece;
+              final name = v == null ? p.name : '${p.name} (${v.label})';
+              final st = pieceState(unit, all);
+              setLocal(() {
+                query = '';
+                billSearchCtrl.clear();
+                scannedItem = null;
+              });
+              if (st == null) {
+                _showToast(
+                  'This piece of $name has not been sold',
+                  isError: true,
+                );
+              } else if (!st.sold) {
+                _showToast(
+                  'This piece of $name was already returned on '
+                  '${st.bill.displayInvoice}',
+                  isError: true,
+                );
+              } else {
+                selectBill(st.bill, piece: (line: st.line, code: unit));
+                if ((cap[st.line] ?? 0) <= 0) {
+                  _showToast(
+                    'Every $name on ${st.bill.displayInvoice} has already '
+                    'been returned',
+                    isError: true,
+                  );
+                }
+              }
+              return true;
+            }
+            final item = itemFor(code);
+            if (item == null) return false;
+            final bills = billsSelling(item);
+            setLocal(() {
+              query = '';
+              billSearchCtrl.clear();
+              scannedItem = bills.isEmpty ? null : item;
+            });
+            if (bills.isEmpty) {
+              _showToast(
+                'No bill found that sold ${item.name}',
+                isError: true,
+              );
+            } else if (bills.length == 1) {
+              selectBill(bills.first);
+            }
+            return true;
+          }
+
+          // While bills are being picked, a scan finds the bill that sold
+          // the item; once one is open, a scan adds an exchange item.
+          _dialogScanSink = busy
+              ? null
+              : (picked == null ? scanBill : scanAdd);
 
           /// Receipt for the whole operation: a pure refund shows the returned
           /// goods; an exchange shows the returned goods (negative) AND the new
@@ -14699,6 +15221,7 @@ class _BillingScreenState extends State<BillingScreen> {
                       paymentMethod: payMethod,
                       exchange: isExchange(),
                       id: reversalId,
+                      codesByIndex: codesFor(picked!, safe, liveCaps, fresh),
                     );
               final sale = adds.isEmpty
                   ? null
@@ -14759,7 +15282,9 @@ class _BillingScreenState extends State<BillingScreen> {
             }
           }
 
+          final scanned = scannedItem;
           final filteredBills = () {
+            if (scanned != null) return billsSelling(scanned).take(40).toList();
             final q = query.trim().toLowerCase();
             final list = q.isEmpty
                 ? sales
@@ -14828,6 +15353,8 @@ class _BillingScreenState extends State<BillingScreen> {
                                       cap = {};
                                       adds.clear();
                                       query = '';
+                                      billSearchCtrl.clear();
+                                      scannedItem = null;
                                       addCtrl.clear();
                                       addQuery = '';
                                       // An E-BILL already sent for this bill
@@ -14853,14 +15380,58 @@ class _BillingScreenState extends State<BillingScreen> {
                     Padding(
                       padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
                       child: TextField(
+                        controller: billSearchCtrl,
                         autofocus: true,
-                        onChanged: (v) => setLocal(() => query = v),
+                        onChanged: (v) => setLocal(() {
+                          query = v;
+                          // Typing searches all bills again.
+                          scannedItem = null;
+                        }),
+                        // A barcode typed by hand and entered finds its
+                        // bill the same way a scan does.
+                        onSubmitted: (v) => scanBill(v),
                         style: GoogleFonts.inter(fontSize: 13),
                         decoration: _dlgInputDecor(
-                          'Search invoice, customer, phone or item...',
+                          'Scan the item\'s barcode, or search invoice, '
+                          'customer, phone or item...',
                         ),
                       ),
                     ),
+                    if (scanned != null)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+                        child: Row(
+                          children: [
+                            const Icon(
+                              Icons.qr_code_scanner_rounded,
+                              size: 15,
+                              color: AppColors.primary,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                '${filteredBills.length} '
+                                'bill${filteredBills.length == 1 ? '' : 's'} sold '
+                                '${scanned.name} - pick the one being '
+                                'returned',
+                                style: GoogleFonts.inter(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: AppColors.primary,
+                                ),
+                              ),
+                            ),
+                            TextButton(
+                              onPressed: () =>
+                                  setLocal(() => scannedItem = null),
+                              child: Text(
+                                'Show all bills',
+                                style: GoogleFonts.inter(fontSize: 12),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
                     SizedBox(
                       height: 340,
                       child: filteredBills.isEmpty
@@ -15029,6 +15600,13 @@ class _BillingScreenState extends State<BillingScreen> {
                               // scan types straight over it. Scanning the
                               // same item again does not raise its quantity;
                               // the + button beside it does that.
+                              // A piece label typed in: as if scanned.
+                              final piece = _pieceFor(v);
+                              if (piece != null) {
+                                addCtrl.clear();
+                                scanPiece(v.trim(), piece);
+                                return;
+                              }
                               final scanned = _scanMatch(v);
                               if (scanned != null && scanned.stock > 0) {
                                 final already = adds.any(
@@ -16115,6 +16693,10 @@ class _BillingScreenState extends State<BillingScreen> {
             // Off in Printer Settings: the bill prints without the UPI QR.
             storeUpiId: _printUpiQr ? _storeUpiId : '',
             logo: logo,
+            freeLinePrices: {
+              for (final (index, item) in tx.items.indexed)
+                index: ?_freeLinePrice(tx.items, item),
+            },
           );
           final printed = ThermalPrinter.rawPrint(target.name, escBytes);
           if (printed) return; // printed via ESC/POS
@@ -19204,6 +19786,27 @@ class _BillingScreenState extends State<BillingScreen> {
                     ),
                   ),
                   PopupMenuItem(
+                    value: 'pieces',
+                    height: 38,
+                    child: Row(
+                      children: [
+                        const Icon(
+                          Icons.qr_code_2_rounded,
+                          size: 14,
+                          color: AppColors.textMuted,
+                        ),
+                        const SizedBox(width: 8),
+                        Text(
+                          'Print piece labels',
+                          style: GoogleFonts.inter(
+                            fontSize: 13,
+                            color: AppColors.textDark,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  PopupMenuItem(
                     value: 'delete',
                     height: 38,
                     child: Row(
@@ -19232,6 +19835,8 @@ class _BillingScreenState extends State<BillingScreen> {
                     _showUpdateStockDialog(p);
                   } else if (v == 'barcode') {
                     _showPrintBarcodeDialog(p);
+                  } else if (v == 'pieces') {
+                    _showPieceLabelsDialog(p);
                   } else if (v == 'delete') {
                     _confirmDeleteProduct(p);
                   }
@@ -19395,6 +20000,215 @@ class _BillingScreenState extends State<BillingScreen> {
   }
 
   // ── Edit / Delete Product ─────────────────────────────────────────────────────
+
+  /// Pieces of [productId] ([variantId] '' for none) that have a piece code
+  /// and, going by the bills, are not sold: labelled and on the shelf.
+  Future<int> _piecesInStock(String productId, String variantId) async {
+    final codes = {
+      for (final e in _unitsByCode.entries)
+        if (e.value.$1 == productId && e.value.$2 == variantId) e.key,
+    };
+    if (codes.isEmpty) return 0;
+    final bills = await LocalDbService.getTransactionsWithProductUnits(
+      productId,
+    );
+    final sold = <String>{};
+    for (final t in bills) {
+      for (final l in t.items) {
+        for (final c in l.unitCodes) {
+          if (!codes.contains(c)) continue;
+          if (l.quantity > 0) {
+            sold.add(c);
+          } else {
+            sold.remove(c);
+          }
+        }
+      }
+    }
+    return codes.length - sold.length;
+  }
+
+  /// Inventory → ⋮ → Print piece labels: a barcode of its own for every
+  /// piece, so selling records the very piece and Return/Exchange opens the
+  /// bill it was sold on. Suggests one label for each piece in stock that
+  /// has none yet. Prints with Print Barcode's label size and printer.
+  Future<void> _showPieceLabelsDialog(Product p) async {
+    final variants = _variantsByProduct[p.id] ?? const <ProductVariant>[];
+    ProductVariant? variant = variants.isEmpty ? null : variants.first;
+    var labelled = await _piecesInStock(p.id, variant?.id ?? '');
+    if (!mounted) return;
+    int stockOf(ProductVariant? v) => v?.stock ?? p.stock;
+    int suggest() => max(0, stockOf(variant) - labelled);
+    final countCtrl = TextEditingController(text: '${suggest()}');
+    var busy = false;
+    final muted = GoogleFonts.inter(fontSize: 12, color: AppColors.textMuted);
+
+    Future<void> create(BuildContext ctx, int count) async {
+      final v = variant;
+      try {
+        final codes = await LocalDbService.createProductUnits(
+          p.id,
+          v?.id ?? '',
+          count,
+        );
+        if (ctx.mounted) Navigator.pop(ctx);
+        await _loadProducts();
+        if (ConnectivityService.instance.isOnline) {
+          ConnectivityService.instance.syncNow();
+        }
+        if (!mounted) return;
+        // A variant's label reads as the variant, at its price.
+        final labelProduct = v == null
+            ? p
+            : Product(
+                id: p.id,
+                name: '${p.name} (${v.label})',
+                description: p.description,
+                price: v.price,
+                buyingPrice: v.buyingPrice,
+                taxPercent: p.taxPercent,
+                hsnCode: p.hsnCode,
+                category: p.category,
+                emoji: p.emoji,
+                sku: v.sku.isNotEmpty ? v.sku : p.sku,
+                stock: v.stock,
+                barcodeNo: v.barcodeNo,
+              );
+        await _printBarcode(
+          labelProduct,
+          codes: codes,
+          labelW: _barcodeLabelW,
+          labelH: _barcodeLabelH,
+          labelsPerRow: _barcodePerRow,
+          printerName: _barcodePrinter,
+        );
+      } catch (e) {
+        if (ctx.mounted) Navigator.pop(ctx);
+        if (mounted) {
+          _showToast('Could not make piece labels: $e', isError: true);
+        }
+      }
+    }
+
+    await showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) {
+          final count = int.tryParse(countCtrl.text.trim()) ?? 0;
+          return AlertDialog(
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(20),
+            ),
+            title: Text(
+              'Print piece labels',
+              style: GoogleFonts.manrope(
+                fontSize: 17,
+                fontWeight: FontWeight.w800,
+                color: AppColors.textDark,
+              ),
+            ),
+            content: SizedBox(
+              width: 380,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    p.name,
+                    style: GoogleFonts.inter(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                      color: AppColors.textDark,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    'Every piece gets a barcode of its own. Scan it when '
+                    'selling, and at Return/Exchange the bill it was sold '
+                    'on opens.',
+                    style: muted,
+                  ),
+                  if (variants.isNotEmpty) ...[
+                    const SizedBox(height: 14),
+                    DropdownButtonFormField<String>(
+                      initialValue: variant?.id,
+                      isExpanded: true,
+                      decoration: const InputDecoration(
+                        labelText: 'Variant',
+                        isDense: true,
+                        border: OutlineInputBorder(),
+                      ),
+                      items: [
+                        for (final v in variants)
+                          DropdownMenuItem(value: v.id, child: Text(v.label)),
+                      ],
+                      onChanged: busy
+                          ? null
+                          : (id) async {
+                              final v = variants.firstWhere((v) => v.id == id);
+                              final n = await _piecesInStock(p.id, v.id);
+                              setLocal(() {
+                                variant = v;
+                                labelled = n;
+                                countCtrl.text = '${suggest()}';
+                              });
+                            },
+                    ),
+                  ],
+                  const SizedBox(height: 14),
+                  Text(
+                    'In stock: ${stockOf(variant)}   ·   '
+                    'Already labelled: $labelled',
+                    style: muted,
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: countCtrl,
+                    enabled: !busy,
+                    keyboardType: TextInputType.number,
+                    inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                    decoration: const InputDecoration(
+                      labelText: 'Labels to print',
+                      isDense: true,
+                      border: OutlineInputBorder(),
+                    ),
+                    onChanged: (_) => setLocal(() {}),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    'Uses the label size and printer of Print Barcode.',
+                    style: muted.copyWith(fontSize: 11),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: busy ? null : () => Navigator.pop(ctx),
+                child: const Text('Cancel'),
+              ),
+              ElevatedButton.icon(
+                onPressed: busy || count <= 0 || count > 2000
+                    ? null
+                    : () {
+                        setLocal(() => busy = true);
+                        create(ctx, count);
+                      },
+                icon: const Icon(Icons.print_rounded, size: 15),
+                label: Text(
+                  count == 1 ? 'Print 1 label' : 'Print $count labels',
+                ),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: AppColors.primary,
+                  foregroundColor: Colors.white,
+                ),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
 
   void _showPrintBarcodeDialog(Product p) {
     int qty = p.stock > 0 ? p.stock : 1;
@@ -19985,31 +20799,40 @@ class _BillingScreenState extends State<BillingScreen> {
     double labelH = 30,
     int labelsPerRow = 1,
     String? printerName,
+    // Piece labels (Inventory → Print piece labels): one label per code,
+    // each with its own code instead of the product's barcode.
+    List<String>? codes,
   }) async {
+    if (codes != null) quantity = codes.length;
     final barcodeVal = p.barcodeNo.isNotEmpty ? p.barcodeNo : p.sku;
     // Follows the 1D / 2D choice made under Print Barcodes' gear, so a
     // product's own label prints the same kind of code as the bulk print.
     final qr = _barcodeType == '2d';
-    String svgStr;
-    if (qr) {
-      svgStr = bc.Barcode.qrCode().toSvg(barcodeVal, width: 80, height: 80);
-    } else {
-      try {
-        svgStr = bc.Barcode.ean13().toSvg(
-          barcodeVal,
-          width: 200,
-          height: 60,
-          drawText: false,
-        );
-      } catch (_) {
-        svgStr = bc.Barcode.code128().toSvg(
-          barcodeVal,
-          width: 200,
-          height: 60,
-          drawText: false,
-        );
+    String svgFor(String barcodeVal) {
+      String svgStr;
+      if (qr) {
+        svgStr = bc.Barcode.qrCode().toSvg(barcodeVal, width: 80, height: 80);
+      } else {
+        try {
+          svgStr = bc.Barcode.ean13().toSvg(
+            barcodeVal,
+            width: 200,
+            height: 60,
+            drawText: false,
+          );
+        } catch (_) {
+          svgStr = bc.Barcode.code128().toSvg(
+            barcodeVal,
+            width: 200,
+            height: 60,
+            drawText: false,
+          );
+        }
       }
+      return svgStr;
     }
+
+    final productSvg = svgFor(barcodeVal);
 
     final regularData = await rootBundle.load(
       'assets/fonts/NotoSans-Regular.ttf',
@@ -20031,7 +20854,9 @@ class _BillingScreenState extends State<BillingScreen> {
     final pageFormat = PdfPageFormat(pageW, pageH);
 
     final pad = 5.0 * PdfPageFormat.mm;
-    pw.Widget labelCell() => qr
+    pw.Widget labelCell([String? code]) {
+      final svgStr = code == null ? productSvg : svgFor(code);
+      return qr
         ? _qrLabelPdf(
             cellW: cellW,
             cellH: cellH,
@@ -20078,12 +20903,14 @@ class _BillingScreenState extends State<BillingScreen> {
         ],
       ),
     );
+    }
 
     int printed = 0;
     while (printed < quantity) {
       final n = ((quantity - printed) < labelsPerRow)
           ? (quantity - printed)
           : labelsPerRow;
+      final first = printed;
       doc.addPage(
         pw.Page(
           pageFormat: pageFormat,
@@ -20092,7 +20919,7 @@ class _BillingScreenState extends State<BillingScreen> {
             final cells = <pw.Widget>[];
             for (int i = 0; i < n; i++) {
               if (i > 0) cells.add(pw.SizedBox(width: gap));
-              cells.add(labelCell());
+              cells.add(labelCell(codes?[first + i]));
             }
             return pw.Row(children: cells);
           },
@@ -20234,15 +21061,16 @@ class _BillingScreenState extends State<BillingScreen> {
                               // no printer driver stock configuration needed.
                               ok = LabelPrinter.printBarcodeLabels(
                                 printerName: target.name,
-                                labels: List.filled(
-                                  quantity,
-                                  LabelData(
-                                    name: p.name,
-                                    sku: p.sku,
-                                    price: p.price,
-                                    barcode: p.barcodeNo,
-                                  ),
-                                ),
+                                labels: [
+                                  for (final code
+                                      in codes ?? List.filled(quantity, p.barcodeNo))
+                                    LabelData(
+                                      name: p.name,
+                                      sku: p.sku,
+                                      price: p.price,
+                                      barcode: code,
+                                    ),
+                                ],
                                 labelWmm: labelW,
                                 labelHmm: labelH,
                                 perRow: labelsPerRow,
@@ -29631,19 +30459,18 @@ class _BillingScreenState extends State<BillingScreen> {
 
     final b = StringBuffer();
     b.writeln(
-      'GST,NAME,INV_NO,INV_DATE,NET_AMT,RC,APP_TAX,ITYPE,EC,TAX,TAXABLE,'
-      // SUPPLIER_STATE is appended AFTER the standard columns so the layout
-      // an accountant reads stays exactly where it was.
-      // HSN appended last for the same reason.
-      'TAX_AMT,IGST,CGST,SGST,SUPPLIER_STATE,HSN',
+      // SUPPLIER_STATE and HSN sit with the invoice details, between its
+      // date and its amount, as the owner asked.
+      'GST,NAME,INV_NO,INV_DATE,SUPPLIER_STATE,HSN,NET_AMT,RC,APP_TAX,ITYPE,'
+      'EC,TAX,TAXABLE,TAX_AMT,IGST,CGST,SGST',
     );
     for (final r in rows) {
       b.writeln(
         '${_csvCell(r.gstin)},${_csvCell(r.dealer)},${_csvCell(r.invoiceNo)},'
-        '${d(r.date)},${n(r.net)},N,,Regular,,'
+        '${d(r.date)},${_csvCell(r.supplierState)},${_csvCell(r.hsn)},'
+        '${n(r.net)},N,,Regular,,'
         '${_formatRate(r.rate)},${n(r.taxable)},${n(r.tax)},'
-        '${n(r.igst)},${n(r.cgst)},${n(r.sgst)},'
-        '${_csvCell(r.supplierState)},${_csvCell(r.hsn)}',
+        '${n(r.igst)},${n(r.cgst)},${n(r.sgst)}',
       );
     }
 
@@ -31108,7 +31935,9 @@ class _BillingScreenState extends State<BillingScreen> {
     // code at the start of the store GSTIN.
     final pos = _storePlaceOfSupply();
 
-    final sorted = [...txns]..sort((a, b) => a.createdAt.compareTo(b.createdAt));
+    // Newest first, the order the GST page lists them in, so the file reads
+    // the same as the screen it was exported from.
+    final sorted = [...txns]..sort((a, b) => b.createdAt.compareTo(a.createdAt));
 
     const header =
         'GST,NAME,INV_NO,INV_DATE,NET_AMT,POS,RC,APP_TAX,ITYPE,EC,TAX,TAXABLE,'
@@ -32206,7 +33035,7 @@ class _BillingScreenState extends State<BillingScreen> {
                               SizedBox(
                                 width: 96,
                                 child: Text(
-                                  '${_fmt(item.price)}',
+                                  _fmt(_freeLinePrice(t.items, item) ?? item.price),
                                   textAlign: TextAlign.right,
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
@@ -32219,14 +33048,18 @@ class _BillingScreenState extends State<BillingScreen> {
                               SizedBox(
                                 width: 108,
                                 child: Text(
-                                  '${_fmt(item.total)}',
+                                  _freeLinePrice(t.items, item) != null
+                                      ? 'FREE'
+                                      : _fmt(item.total),
                                   textAlign: TextAlign.right,
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: GoogleFonts.inter(
                                     fontSize: 13,
                                     fontWeight: FontWeight.w700,
-                                    color: AppColors.textDark,
+                                    color: _freeLinePrice(t.items, item) != null
+                                        ? AppColors.success
+                                        : AppColors.textDark,
                                   ),
                                 ),
                               ),
@@ -32257,130 +33090,7 @@ class _BillingScreenState extends State<BillingScreen> {
                         '-${_fmt(t.discountAmount)}',
                         valueColor: Colors.green,
                       ),
-                    // Tax: always visible, tap the pencil to edit; total
-                    // re-derives and both are saved immediately.
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 3),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: Text(
-                              'Tax ($_taxLabel)',
-                              style: GoogleFonts.inter(
-                                fontSize: 13,
-                                color: AppColors.textMuted,
-                              ),
-                            ),
-                          ),
-                          InkWell(
-                            borderRadius: BorderRadius.circular(6),
-                            onTap: () async {
-                              final ctrl = TextEditingController(
-                                text: taxAmount > 0
-                                    ? taxAmount.toStringAsFixed(2)
-                                    : '',
-                              );
-                              final saved = await showDialog<bool>(
-                                context: ctx,
-                                builder: (c2) => AlertDialog(
-                                  backgroundColor: Colors.white,
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(14),
-                                  ),
-                                  title: Text(
-                                    'Edit Tax Amount',
-                                    style: GoogleFonts.manrope(
-                                      fontWeight: FontWeight.w700,
-                                      fontSize: 16,
-                                    ),
-                                  ),
-                                  content: SizedBox(
-                                    width: 240,
-                                    child: TextField(
-                                      controller: ctrl,
-                                      autofocus: true,
-                                      keyboardType:
-                                          const TextInputType.numberWithOptions(
-                                            decimal: true,
-                                          ),
-                                      inputFormatters: [
-                                        FilteringTextInputFormatter.allow(
-                                          RegExp(r'^\d*\.?\d{0,2}'),
-                                        ),
-                                      ],
-                                      style: GoogleFonts.inter(fontSize: 13),
-                                      decoration: _dlgInputDecor('0.00'),
-                                      onSubmitted: (_) =>
-                                          Navigator.pop(c2, true),
-                                    ),
-                                  ),
-                                  actions: [
-                                    TextButton(
-                                      onPressed: () =>
-                                          Navigator.pop(c2, false),
-                                      child: Text(
-                                        'Cancel',
-                                        style: GoogleFonts.inter(
-                                          color: AppColors.textMuted,
-                                        ),
-                                      ),
-                                    ),
-                                    ElevatedButton(
-                                      onPressed: () =>
-                                          Navigator.pop(c2, true),
-                                      style: ElevatedButton.styleFrom(
-                                        backgroundColor: AppColors.primary,
-                                        foregroundColor: Colors.white,
-                                        elevation: 0,
-                                        shape: RoundedRectangleBorder(
-                                          borderRadius: BorderRadius.circular(
-                                            8,
-                                          ),
-                                        ),
-                                      ),
-                                      child: Text(
-                                        'Save',
-                                        style: GoogleFonts.inter(
-                                          fontWeight: FontWeight.w600,
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              );
-                              if (saved == true) {
-                                final v =
-                                    double.tryParse(ctrl.text.trim()) ?? 0;
-                                setLocal(() {
-                                  taxAmount = v;
-                                  total =
-                                      t.subtotal - t.discountAmount + v;
-                                });
-                                persist();
-                              }
-                            },
-                            child: Row(
-                              children: [
-                                Text(
-                                  '${_fmt(taxAmount)}',
-                                  style: GoogleFonts.inter(
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w500,
-                                    color: AppColors.textDark,
-                                  ),
-                                ),
-                                const SizedBox(width: 5),
-                                const Icon(
-                                  Icons.edit_outlined,
-                                  size: 13,
-                                  color: AppColors.textMuted,
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
+                    _txDetailRow('Tax ($_taxLabel)', _fmt(taxAmount)),
                     // Rounded down by hand in the cart's ROUND OFF box: the
                     // same line, and the same ₹0.50 rule, as the printed bill
                     // (the automatic nearest-rupee rounding isn't shown).
@@ -32411,6 +33121,35 @@ class _BillingScreenState extends State<BillingScreen> {
                           ),
                         ),
                       ],
+                    ),
+                    // Same rule as the PROFIT column and the Profit card:
+                    // the bill total less the buying cost of its goods, GST
+                    // left in. Green; red at a loss.
+                    Builder(
+                      builder: (_) {
+                        final buying = {
+                          for (final p in _products) p.id: p.buyingPrice,
+                        };
+                        final profit =
+                            total -
+                            t.items.fold(
+                              0.0,
+                              (a, i) =>
+                                  a + (buying[i.productId] ?? 0) * i.quantity,
+                            );
+                        return Padding(
+                          padding: const EdgeInsets.only(top: 4),
+                          child: _txDetailRow(
+                            'Profit',
+                            profit < 0
+                                ? '-${_fmt(profit.abs())}'
+                                : _fmt(profit),
+                            valueColor: profit < 0
+                                ? AppColors.error
+                                : AppColors.accent,
+                          ),
+                        );
+                      },
                     ),
                   ],
                 ),
@@ -33845,6 +34584,33 @@ class _BillingScreenState extends State<BillingScreen> {
             }
           : null,
     );
+  }
+
+  /// The price a line given free (saved at ₹0) sells at, for showing beside
+  /// it: the same item charged on this bill, else its price in Inventory
+  /// now. Null for an ordinary line, and for an item that is ₹0 anyway.
+  double? _freeLinePrice(List<TransactionItem> lines, TransactionItem item) {
+    if (item.price != 0 || item.quantity <= 0 || item.productId.isEmpty) {
+      return null;
+    }
+    for (final o in lines) {
+      if (o.productId == item.productId &&
+          o.variantId == item.variantId &&
+          o.price > 0) {
+        return o.price;
+      }
+    }
+    double? price;
+    if (item.variantId != null) {
+      for (final v in _variantsByProduct[item.productId] ?? const []) {
+        if (v.id == item.variantId) price = v.price;
+      }
+    } else {
+      for (final p in _products) {
+        if (p.id == item.productId) price = p.price;
+      }
+    }
+    return price != null && price > 0 ? price : null;
   }
 
   Widget _txDetailRow(String label, String value, {Color? valueColor}) =>
@@ -36758,12 +37524,21 @@ class _CartRow extends StatefulWidget {
   final CartProvider cart;
   final String currencySymbol;
   final String taxLabel;
+
+  /// Slides in when first shown; off for a line only shown leaving.
+  final bool animateIn;
+
+  /// The product has piece labels (Inventory → Print piece labels): a note
+  /// shows when some of the line's pieces were added without a scan.
+  final bool pieceTracked;
   const _CartRow({
     super.key,
     required this.item,
     required this.cart,
     required this.currencySymbol,
     this.taxLabel = 'GST',
+    this.animateIn = true,
+    this.pieceTracked = false,
   });
   @override
   State<_CartRow> createState() => _CartRowState();
@@ -36781,6 +37556,7 @@ class _CartRowState extends State<_CartRow>
     vsync: this,
     duration: const Duration(milliseconds: 320),
     reverseDuration: const Duration(milliseconds: 340),
+    value: widget.animateIn ? 0 : 1,
   )..forward();
   late int _seenQty = widget.item.quantity;
   int _adds = 0;
@@ -36886,6 +37662,10 @@ class _CartRowState extends State<_CartRow>
       color: AppColors.primary,
     );
     final skuText = 'SKU: ${widget.item.product.sku}'.toUpperCase();
+    // Pieces on the line that no piece code was scanned for.
+    final unscanned = widget.pieceTracked
+        ? widget.item.quantity - widget.item.billedUnitCodes.length
+        : 0;
     final skuStyle = GoogleFonts.inter(
       fontSize: 10,
       fontWeight: FontWeight.w300,
@@ -36903,6 +37683,19 @@ class _CartRowState extends State<_CartRow>
         ),
         const SizedBox(height: 2),
         Text(skuText, style: skuStyle),
+        if (unscanned > 0)
+          Text(
+            unscanned == 1
+                ? '1 piece not scanned - not traceable'
+                : '$unscanned pieces not scanned - not traceable',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: GoogleFonts.inter(
+              fontSize: 10,
+              fontWeight: FontWeight.w500,
+              color: const Color(0xFFB45309),
+            ),
+          ),
       ],
     );
     return Padding(
@@ -37919,209 +38712,6 @@ class _TaxSummaryRowState extends State<_TaxSummaryRow> {
   }
 }
 
-/// The bill's total, each digit rolling to its new value like a meter
-/// instead of the whole figure jumping. Places are counted from the right,
-/// so the rupees and paise keep their places; a place the total gains (₹0 to
-/// ₹1,000) opens up and rolls in from 0, and one it loses folds away. The ₹
-/// (and a minus) stay put in front.
-class _RollingFigure extends StatefulWidget {
-  final String text;
-  final TextStyle style;
-  const _RollingFigure({required this.text, required this.style});
-
-  @override
-  State<_RollingFigure> createState() => _RollingFigureState();
-}
-
-class _FigurePlace {
-  _FigurePlace(this.char, this.controller, {required this.fresh})
-    : shown = CurvedAnimation(
-        parent: controller,
-        curve: Curves.easeOutCubic,
-        reverseCurve: Curves.easeInOutCubic,
-      );
-  String char;
-  final AnimationController controller;
-  final CurvedAnimation shown;
-
-  /// Opened after the figure first showed: its digit rolls in from 0.
-  final bool fresh;
-  bool leaving = false;
-
-  void dispose() {
-    shown.dispose();
-    controller.dispose();
-  }
-}
-
-class _RollingFigureState extends State<_RollingFigure>
-    with TickerProviderStateMixin {
-  /// By place, counted from the right: 1 is the last paisa.
-  final _places = <int, _FigurePlace>{};
-  String _prefix = '';
-
-  @override
-  void initState() {
-    super.initState();
-    _sync(animate: false);
-  }
-
-  @override
-  void didUpdateWidget(covariant _RollingFigure oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.text != widget.text) _sync(animate: true);
-  }
-
-  @override
-  void dispose() {
-    for (final p in _places.values) {
-      p.dispose();
-    }
-    super.dispose();
-  }
-
-  void _sync({required bool animate}) {
-    final text = widget.text;
-    _prefix = RegExp(r'^\D*').stringMatch(text) ?? '';
-    final body = text.substring(_prefix.length);
-    final n = body.length;
-    for (var place = 1; place <= n; place++) {
-      final char = body[n - place];
-      final existing = _places[place];
-      if (existing != null) {
-        existing.char = char;
-        if (existing.leaving) {
-          existing.leaving = false;
-          existing.controller.forward();
-        }
-        continue;
-      }
-      final controller = AnimationController(
-        vsync: this,
-        duration: const Duration(milliseconds: 600),
-        reverseDuration: const Duration(milliseconds: 450),
-        value: animate ? 0 : 1,
-      );
-      _places[place] = _FigurePlace(char, controller, fresh: animate);
-      controller.forward();
-    }
-    for (final entry in _places.entries.toList()) {
-      final p = entry.value;
-      if (entry.key <= n || p.leaving) continue;
-      p.leaving = true;
-      p.controller.reverse().then((_) {
-        if (!mounted || !p.leaving) return;
-        setState(() => _places.remove(entry.key));
-        p.dispose();
-      });
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final style = widget.style;
-    final order = _places.keys.toList()..sort((a, b) => b.compareTo(a));
-    return Semantics(
-      label: widget.text,
-      excludeSemantics: true,
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (_prefix.isNotEmpty) Text(_prefix, style: style),
-          for (final place in order)
-            SizeTransition(
-              key: ValueKey(place),
-              axis: Axis.horizontal,
-              sizeFactor: _places[place]!.shown,
-              alignment: Alignment.centerRight,
-              child: FadeTransition(
-                opacity: _places[place]!.shown,
-                child: RegExp(r'^\d$').hasMatch(_places[place]!.char)
-                    ? _RollingDigit(
-                        key: const ValueKey('digit'),
-                        digit: int.parse(_places[place]!.char),
-                        from: _places[place]!.fresh ? 0 : null,
-                        style: style,
-                      )
-                    : Text(
-                        _places[place]!.char,
-                        key: ValueKey('c${_places[place]!.char}'),
-                        style: style,
-                      ),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-}
-
-class _RollingDigit extends StatefulWidget {
-  final int digit;
-
-  /// Rolls in from this digit when first shown; null shows [digit] still.
-  final double? from;
-  final TextStyle style;
-  const _RollingDigit({
-    super.key,
-    required this.digit,
-    this.from,
-    required this.style,
-  });
-
-  @override
-  State<_RollingDigit> createState() => _RollingDigitState();
-}
-
-class _RollingDigitState extends State<_RollingDigit> {
-  /// Where the roll is heading. Each change takes the short way round
-  /// (9 → 0 rolls one step up, not nine down).
-  late double _target = widget.digit.toDouble();
-
-  @override
-  void didUpdateWidget(covariant _RollingDigit oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    var step = (widget.digit - _target.round()) % 10;
-    if (step > 5) step -= 10;
-    _target += step;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    Text face(int d) => Text('${d % 10}', style: widget.style);
-    return TweenAnimationBuilder<double>(
-      tween: Tween<double>(begin: widget.from, end: _target),
-      duration: const Duration(milliseconds: 900),
-      curve: Curves.easeOutCubic,
-      builder: (context, v, _) {
-        final low = v.floor();
-        final frac = v - low;
-        return ClipRect(
-          child: Stack(
-            children: [
-              // Sizes the slot; tabular digits are all this wide.
-              Opacity(opacity: 0, child: face(0)),
-              Positioned.fill(
-                child: FractionalTranslation(
-                  translation: Offset(0, -frac),
-                  child: face(low),
-                ),
-              ),
-              if (frac > 0)
-                Positioned.fill(
-                  child: FractionalTranslation(
-                    translation: Offset(0, 1 - frac),
-                    child: face(low + 1),
-                  ),
-                ),
-            ],
-          ),
-        );
-      },
-    );
-  }
-}
-
 /// A figure typed in place (the discount, the round off): only as wide as
 /// what's in it, so the "-" or "−₹" before it sits right against the number
 /// instead of at the far side of a fixed-width box.
@@ -39022,6 +39612,10 @@ class _ExchangeAdd {
   double get price => variant?.price ?? product.price;
 
   int get stock => variant?.stock ?? product.stock;
+
+  /// Piece codes scanned for it (Inventory → Print piece labels), one per
+  /// piece; the new sale records the first [qty] of them.
+  final List<String> unitCodes = [];
 }
 
 /// One row of the GST purchase register: one supplier invoice at one GST

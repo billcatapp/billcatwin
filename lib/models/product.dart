@@ -152,6 +152,16 @@ class CartItem {
   /// None on a returned (negative) line.
   int get freeUnits => quantity <= 0 ? 0 : freeQty.clamp(0, quantity);
 
+  /// Piece codes scanned onto this line (Inventory → Print piece labels),
+  /// one per piece; fewer than [quantity] when some were added without a
+  /// scan. Only the first [quantity] go on the bill.
+  final List<String> unitCodes = [];
+
+  /// The piece codes the bill records: never more than the line holds.
+  List<String> get billedUnitCodes => quantity <= 0
+      ? const []
+      : unitCodes.take(quantity).toList();
+
   /// Every unit on the line is free.
   bool get free => quantity > 0 && freeUnits >= quantity;
 
@@ -163,7 +173,14 @@ class CartItem {
   /// The line as it goes on the bill: the charged units at the price, and
   /// the free units as their own ₹0 line beside them.
   List<TransactionItem> billLines(double taxRate) {
-    TransactionItem line(double price, int qty) => TransactionItem(
+    // The charged units take the first piece codes, the free ones the rest.
+    final codes = billedUnitCodes;
+    final chargedQty = quantity - freeUnits;
+    final chargedCodes = chargedQty <= 0
+        ? const <String>[]
+        : codes.take(chargedQty).toList();
+    final freeCodes = codes.skip(chargedCodes.length).toList();
+    TransactionItem line(double price, int qty, List<String> unitCodes) => TransactionItem(
       productId: product.id,
       productName: product.name,
       description: product.description,
@@ -174,11 +191,12 @@ class CartItem {
       // Freeze the rate actually charged, so reprinted receipts stay
       // accurate even if the product's or store's rate changes later.
       taxPercent: product.rateWith(taxRate),
+      unitCodes: unitCodes,
     );
     final charged = quantity - freeUnits;
     return [
-      if (charged != 0 || freeUnits == 0) line(listPrice, charged),
-      if (freeUnits > 0) line(0, freeUnits),
+      if (charged != 0 || freeUnits == 0) line(listPrice, charged, chargedCodes),
+      if (freeUnits > 0) line(0, freeUnits, freeCodes),
     ];
   }
   /// What the line charges: only the units not given free.

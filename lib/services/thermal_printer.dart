@@ -123,6 +123,9 @@ class ThermalPrinter {
     required String currencySymbol,
     String storeUpiId = '',
     LogoBitmap? logo,
+    // The price of each line given free (saved at ₹0), by its place in
+    // tx.items: printed under RATE, with FREE under AMT.
+    Map<int, double> freeLinePrices = const {},
   }) {
     final isRupee = currencySymbol == '₹';
     String money(double v) =>
@@ -257,18 +260,20 @@ class ThermalPrinter {
     b.addAll([_esc, 0x21, 0x00]);
     b.add(_lf);
     var inclusiveSubtotal = 0.0;
-    for (final i in tx.items) {
+    for (final (index, i) in tx.items.indexed) {
       final incl = lineInclusive(i);
       inclusiveSubtotal += incl;
       // Guard the division: a zero quantity would otherwise print infinity.
       final unit = i.quantity > 0 ? incl / i.quantity : incl;
+      final freeAt = freeLinePrices[index];
       final nameLines = _wrap(i.displayName, _nameW);
       _line(
         b,
         nameLines.first.padRight(_nameW) +
             '${i.quantity}'.padLeft(_qtyW) +
-            unit.toStringAsFixed(2).padLeft(_rateW) +
-            incl.toStringAsFixed(2).padLeft(_amtW),
+            (freeAt ?? unit).toStringAsFixed(2).padLeft(_rateW) +
+            (freeAt != null ? 'FREE' : incl.toStringAsFixed(2))
+                .padLeft(_amtW),
       );
       for (final l in nameLines.skip(1)) {
         _line(b, l);

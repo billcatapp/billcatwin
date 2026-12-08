@@ -13,6 +13,10 @@ class TransactionItem {
   /// store-wide rate for those.
   final double taxPercent;
 
+  /// Piece codes (Inventory → Print piece labels) of the pieces this line
+  /// sold, or took back on a return. Empty for goods sold without one.
+  final List<String> unitCodes;
+
   const TransactionItem({
     required this.productId,
     required this.productName,
@@ -22,6 +26,7 @@ class TransactionItem {
     this.variantId,
     this.variantLabel,
     this.taxPercent = 0,
+    this.unitCodes = const [],
   });
 
   double get total => price * quantity;
@@ -40,6 +45,8 @@ class TransactionItem {
     'variantId': variantId,
     'variantLabel': variantLabel,
     'taxPercent': taxPercent,
+    // Only when there are any, so other lines stay as they always were.
+    if (unitCodes.isNotEmpty) 'unitCodes': unitCodes,
   };
 
   factory TransactionItem.fromMap(Map<String, dynamic> m) => TransactionItem(
@@ -53,6 +60,9 @@ class TransactionItem {
     variantId: m['variantId'] as String?,
     variantLabel: m['variantLabel'] as String?,
     taxPercent: (m['taxPercent'] as num?)?.toDouble() ?? 0,
+    unitCodes: [
+      for (final c in (m['unitCodes'] as List?) ?? const []) c.toString(),
+    ],
   );
 }
 
