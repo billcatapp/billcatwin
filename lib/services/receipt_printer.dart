@@ -180,6 +180,13 @@ class ReceiptPrinter {
     String storeUpiId = '',
     String docType = 'Invoice',
   }) async {
+    // A return's reason prints just above the footer, which every layout
+    // shows, so no layout needs its own copy.
+    if (tx.reason.isNotEmpty) {
+      receiptFooter = receiptFooter.isEmpty
+          ? 'Reason: ${tx.reason}'
+          : 'Reason: ${tx.reason}\n$receiptFooter';
+    }
     // ── Named-layout routers ──────────────────────────────────────────────
     final _sharedArgs = (
       storeName: storeName, storeAddress: storeAddress,

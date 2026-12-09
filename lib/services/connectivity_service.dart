@@ -473,6 +473,9 @@ class ConnectivityService extends ChangeNotifier {
                         'description': p.description,
                         'dealer_name': p.dealerName,
                         'barcode_no': p.barcodeNo,
+                        // Only when not the default, so a project that has not run
+                        // add_product_stock_unit.sql still syncs every pcs product.
+                        if (p.unit != 'pcs') 'unit': p.unit,
                       },
                     )
                     .toList(),
@@ -603,6 +606,9 @@ class ConnectivityService extends ChangeNotifier {
                         'hybrid_upi': t.hybridUpi,
                         'salesperson': t.salesperson,
                         'gst_billed': t.gstBilled,
+                        // Only when there is one, so bills keep uploading
+                        // before add_return_reason.sql has been run.
+                        if (t.reason.isNotEmpty) 'reason': t.reason,
                       },
                     )
                     .toList(),
@@ -1239,6 +1245,7 @@ class ConnectivityService extends ChangeNotifier {
     'description': (r['description'] as String?) ?? '',
     'dealer_name': (r['dealer_name'] as String?) ?? '',
     'barcode_no': (r['barcode_no'] as String?) ?? '',
+    'unit': (r['unit'] as String?) ?? 'pcs',
     // Local-only today; harmless empty when the cloud column is absent.
     'purchase_date': (r['purchase_date'] as String?) ?? '',
     'synced': 1,
@@ -1311,6 +1318,8 @@ class ConnectivityService extends ChangeNotifier {
       // A GST bill unless the cloud says otherwise — including when the
       // column is absent because add_gst_billed.sql has not been run.
       gstBilled: r['gst_billed'] != false,
+      // Empty when the cloud column is absent (add_return_reason.sql not run).
+      reason: (r['reason'] as String?) ?? '',
     );
   }
 

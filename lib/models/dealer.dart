@@ -8,6 +8,10 @@ class Dealer {
 
   /// Where the dealer is, empty when not entered.
   final String address;
+
+  /// Dealer's email and state, empty when not entered (Add Dealer).
+  final String email;
+  final String state;
   final String notes;
   final String createdAt;
 
@@ -17,6 +21,8 @@ class Dealer {
     this.phone = '',
     this.gstin = '',
     this.address = '',
+    this.email = '',
+    this.state = '',
     this.notes = '',
     this.createdAt = '',
   });
@@ -27,6 +33,8 @@ class Dealer {
     'phone': phone,
     'gstin': gstin,
     'address': address,
+    'email': email,
+    'state': state,
     'notes': notes,
     'created_at': createdAt,
   };
@@ -37,6 +45,8 @@ class Dealer {
     phone: (m['phone'] as String?) ?? '',
     gstin: (m['gstin'] as String?) ?? '',
     address: (m['address'] as String?) ?? '',
+    email: (m['email'] as String?) ?? '',
+    state: (m['state'] as String?) ?? '',
     notes: (m['notes'] as String?) ?? '',
     createdAt: (m['created_at'] as String?) ?? '',
   );

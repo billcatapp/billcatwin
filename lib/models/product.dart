@@ -52,6 +52,10 @@ class Product {
   /// is built from this till's own records.
   final bool gstPurchase;
 
+  /// How [stock] is counted: pcs, kg, box and so on. Only a label; the
+  /// stock math is the same whatever it says.
+  final String unit;
+
   const Product({
     required this.id,
     required this.name,
@@ -68,6 +72,7 @@ class Product {
     this.dealerName = '',
     this.purchaseDate = '',
     this.gstPurchase = true,
+    this.unit = 'pcs',
   });
 
   Map<String, dynamic> toMap() => {
@@ -86,6 +91,7 @@ class Product {
     'dealer_name': dealerName,
     'purchase_date': purchaseDate,
     'gst_purchase': gstPurchase ? 1 : 0,
+    'unit': unit,
     'synced': 0,
   };
 
@@ -105,6 +111,7 @@ class Product {
     dealerName: (m['dealer_name'] as String?) ?? '',
     purchaseDate: (m['purchase_date'] as String?) ?? '',
     gstPurchase: ((m['gst_purchase'] as num?)?.toInt() ?? 1) != 0,
+    unit: (m['unit'] as String?) ?? 'pcs',
   );
 
   Product copyWith({
@@ -116,6 +123,7 @@ class Product {
     String? category,
     String? hsnCode,
     bool? gstPurchase,
+    String? unit,
   }) => Product(
     id: id,
     name: name,
@@ -132,6 +140,7 @@ class Product {
     dealerName: dealerName ?? this.dealerName,
     purchaseDate: purchaseDate ?? this.purchaseDate,
     gstPurchase: gstPurchase ?? this.gstPurchase,
+    unit: unit ?? this.unit,
   );
 }
 

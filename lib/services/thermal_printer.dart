@@ -205,6 +205,7 @@ class ThermalPrinter {
     // Each omitted when unset, so a till with no staff list and a walk-in
     // customer prints the same compact block it always did.
     if (tx.salesperson.isNotEmpty) detail('Salesperson', tx.salesperson);
+    if (tx.reason.isNotEmpty) detail('Reason', tx.reason);
     if (tx.customerName != null && tx.customerName!.isNotEmpty) {
       detail('Customer', tx.customerName!);
     }

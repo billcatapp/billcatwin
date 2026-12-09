@@ -102,6 +102,10 @@ class TransactionRecord {
   /// its exports leave it out.
   final bool gstBilled;
 
+  /// Why goods came back, picked or typed in Return / Exchange. Empty on
+  /// sales, and on returns taken before the reason box existed.
+  final String reason;
+
   const TransactionRecord({
     required this.id,
     this.invoiceNumber,
@@ -120,6 +124,7 @@ class TransactionRecord {
     this.hybridUpi = 0,
     this.salesperson = '',
     this.gstBilled = true,
+    this.reason = '',
   });
 
   /// Fractional tolerance keeps rounding noise from flagging a paid bill.
@@ -219,6 +224,7 @@ class TransactionRecord {
     'hybrid_upi': hybridUpi,
     'salesperson': salesperson,
     'gst_billed': gstBilled ? 1 : 0,
+    'reason': reason,
   };
 
   factory TransactionRecord.fromMap(Map<String, dynamic> m) {
@@ -243,6 +249,7 @@ class TransactionRecord {
       // Absent on rows written before the column existed: those were all
       // GST bills.
       gstBilled: ((m['gst_billed'] as num?)?.toInt() ?? 1) != 0,
+      reason: (m['reason'] as String?) ?? '',
     );
   }
 }

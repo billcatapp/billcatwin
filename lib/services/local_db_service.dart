@@ -1,4 +1,4 @@
-import 'dart:convert' show jsonEncode, jsonDecode;
+import 'dart:convert' show jsonEncode, jsonDecode, utf8;
 import 'dart:io';
 import 'dart:math' show Random;
 import 'package:path_provider/path_provider.dart';
@@ -67,6 +67,7 @@ class LocalDbService {
       'dealer_name': "TEXT NOT NULL DEFAULT ''",
       'purchase_date': "TEXT NOT NULL DEFAULT ''",
       'gst_purchase': 'INTEGER NOT NULL DEFAULT 1',
+      'unit': "TEXT NOT NULL DEFAULT 'pcs'",
       'rev': 'INTEGER NOT NULL DEFAULT 0',
     },
     'product_variants': {
@@ -82,6 +83,7 @@ class LocalDbService {
       'hybrid_upi': 'REAL NOT NULL DEFAULT 0',
       'salesperson': "TEXT NOT NULL DEFAULT ''",
       'gst_billed': 'INTEGER NOT NULL DEFAULT 1',
+      'reason': "TEXT NOT NULL DEFAULT ''",
     },
     'customers': {
       'address': 'TEXT',
@@ -96,6 +98,8 @@ class LocalDbService {
     'dealers': {
       'gstin': "TEXT NOT NULL DEFAULT ''",
       'address': "TEXT NOT NULL DEFAULT ''",
+      'email': "TEXT NOT NULL DEFAULT ''",
+      'state': "TEXT NOT NULL DEFAULT ''",
     },
     'purchases': {
       'dealer_gstin': "TEXT NOT NULL DEFAULT ''",
@@ -435,6 +439,8 @@ class LocalDbService {
       phone TEXT NOT NULL DEFAULT '',
       gstin TEXT NOT NULL DEFAULT '',
       address TEXT NOT NULL DEFAULT '',
+      email TEXT NOT NULL DEFAULT '',
+      state TEXT NOT NULL DEFAULT '',
       notes TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL DEFAULT '',
       deleted INTEGER NOT NULL DEFAULT 0
@@ -557,6 +563,7 @@ class LocalDbService {
         dealer_name TEXT NOT NULL DEFAULT '',
         purchase_date TEXT NOT NULL DEFAULT '',
         gst_purchase INTEGER NOT NULL DEFAULT 1,
+        unit TEXT NOT NULL DEFAULT 'pcs',
         synced INTEGER NOT NULL DEFAULT 0,
         deleted INTEGER NOT NULL DEFAULT 0,
         rev INTEGER NOT NULL DEFAULT 0
@@ -582,7 +589,8 @@ class LocalDbService {
         hybrid_cash REAL NOT NULL DEFAULT 0,
         hybrid_upi REAL NOT NULL DEFAULT 0,
         salesperson TEXT NOT NULL DEFAULT '',
-        gst_billed INTEGER NOT NULL DEFAULT 1
+        gst_billed INTEGER NOT NULL DEFAULT 1,
+        reason TEXT NOT NULL DEFAULT ''
       )
     ''');
     await db.execute('''
@@ -1513,6 +1521,65 @@ class LocalDbService {
     return next;
   }
 
+  /// A barcode number worked out from [seed] (a product's or variant's id),
+  /// not counted up: every PC works out the same number for the same item,
+  /// even offline, so no two PCs (or a PC after a reinstall, or one that
+  /// lost rows to the old 1,000-row sync bug) can give one number to two
+  /// items or two numbers to one. Counting up did both: a PC that couldn't
+  /// see some products gave their numbers again, and their labels then
+  /// scanned as "2 products".
+  ///
+  /// Still BillCat's own 12-digit 200 series (EAN-13 once printed). A number
+  /// any product, variant or piece on this PC has, deleted ones included,
+  /// is skipped for the next one worked out from the same seed, and so is
+  /// any in [taken].
+  static Future<String> _barcodeFor(
+    String seed, {
+    Set<String> taken = const {},
+  }) async {
+    final database = await db;
+    for (var attempt = 0; ; attempt++) {
+      // FNV-1a, 64-bit: the same digits on every PC and every run.
+      var h = 0xcbf29ce484222325;
+      for (final b in utf8.encode('$seed#$attempt')) {
+        h ^= b;
+        h *= 0x100000001b3;
+      }
+      final n = (h & 0x7fffffffffffffff) % 1000000000;
+      final code = '200${n.toString().padLeft(9, '0')}';
+      if (taken.contains(code)) continue;
+      final used = await database.rawQuery(
+        'SELECT 1 FROM products WHERE barcode_no = ? '
+        'UNION ALL SELECT 1 FROM product_variants WHERE barcode_no = ? '
+        'UNION ALL SELECT 1 FROM product_units WHERE code = ? LIMIT 1',
+        [code, code, code],
+      );
+      if (used.isEmpty) return code;
+    }
+  }
+
+  /// Gives a product ([table] 'products') or variant ('product_variants') a
+  /// new barcode number, for one that shares its number with another item.
+  /// Its old labels stop scanning as it; returns the new number.
+  static Future<String> giveNewBarcode(String table, String id) async {
+    if (table != 'products' && table != 'product_variants') {
+      throw ArgumentError.value(table, 'table');
+    }
+    late String code;
+    await _oneAtATime(() async {
+      final database = await db;
+      code = await _barcodeFor(
+        '$id#new#${DateTime.now().microsecondsSinceEpoch}',
+      );
+      await database.rawUpdate(
+        'UPDATE $table SET barcode_no = ?, synced = 0, rev = rev + 1 '
+        'WHERE id = ?',
+        [code, id],
+      );
+    });
+    return code;
+  }
+
   static Future<void> assignMissingBarcodeNos() =>
       _oneAtATime(_assignMissingBarcodeNos);
 
@@ -1527,7 +1594,8 @@ class LocalDbService {
       where: "(barcode_no = '' OR barcode_no IS NULL) AND deleted = 0",
     );
     for (final row in rows) {
-      final next = await getNextBarcodeNo();
+      // Worked out from the id: the same number on every PC.
+      final next = await _barcodeFor(row['id'] as String);
       await database.rawUpdate(
         'UPDATE products SET barcode_no = ?, synced = 0, rev = rev + 1 '
         "WHERE id = ? AND (barcode_no = '' OR barcode_no IS NULL)",
@@ -1547,7 +1615,7 @@ class LocalDbService {
       where: "(barcode_no = '' OR barcode_no IS NULL) AND deleted = 0",
     );
     for (final row in rows) {
-      final next = await getNextBarcodeNo();
+      final next = await _barcodeFor(row['id'] as String);
       await database.rawUpdate(
         'UPDATE product_variants SET barcode_no = ?, synced = 0, '
         "rev = rev + 1 WHERE id = ? AND (barcode_no = '' OR barcode_no IS NULL)",
@@ -1570,11 +1638,15 @@ class LocalDbService {
     if (count <= 0) return codes;
     await _oneAtATime(() async {
       final database = await db;
-      final first = int.parse(await getNextBarcodeNo());
       final now = DateTime.now().toUtc().toIso8601String();
       final batch = database.batch();
-      for (var n = first; n < first + count; n++) {
-        final code = n.toString().padLeft(12, '0');
+      for (var n = 0; n < count; n++) {
+        // Worked out like product numbers, each from a seed of its own, so
+        // pieces made on two PCs at once can't share a code.
+        final code = await _barcodeFor(
+          const Uuid().v4(),
+          taken: codes.toSet(),
+        );
         codes.add(code);
         batch.insert('product_units', {
           'code': code,
@@ -1584,10 +1656,6 @@ class LocalDbService {
           'synced': 0,
         }, conflictAlgorithm: ConflictAlgorithm.ignore);
       }
-      batch.insert('settings', {
-        'key': _barcodeMarkKey,
-        'value': codes.last,
-      }, conflictAlgorithm: ConflictAlgorithm.replace);
       await batch.commit(noResult: true);
     });
     return codes;

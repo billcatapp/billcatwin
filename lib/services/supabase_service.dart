@@ -25,6 +25,19 @@ static Future<AuthResponse> signIn(String email, String password) async {
     await client.auth.resetPasswordForEmail(email.trim().toLowerCase());
   }
 
+  /// The same 6-digit reset code as [resetPassword], tagged as Owner Access
+  /// ("Forgot passcode?"), so the Reset password email template can word it
+  /// as "Recover Owner Access password". The tag only changes the email's
+  /// wording: checking the code ([verifyRecoveryOtp]) is the same. Supabase
+  /// only keeps the tag when billcat://owner-access is in Authentication →
+  /// URL Configuration → Redirect URLs; otherwise the normal email goes.
+  static Future<void> resetOwnerPasscode(String email) async {
+    await client.auth.resetPasswordForEmail(
+      email.trim().toLowerCase(),
+      redirectTo: 'billcat://owner-access',
+    );
+  }
+
   /// Checks the 6-digit code from a password-reset email. A right code signs
   /// the user in for the reset, so the new password can then be saved.
   static Future<void> verifyRecoveryOtp(String email, String token) async {

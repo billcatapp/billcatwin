@@ -105,6 +105,11 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
           AuthTextField(
             controller: _emailController,
             hint: 'you@example.com',
+            // Enter sends the code, as Send Code does.
+            textInputAction: TextInputAction.done,
+            onFieldSubmitted: (_) {
+              if (!_isLoading) _submit();
+            },
             validator: (v) =>
                 v != null && v.contains('@') ? null : 'Enter a valid email',
           ),
