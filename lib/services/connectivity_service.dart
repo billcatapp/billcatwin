@@ -473,9 +473,11 @@ class ConnectivityService extends ChangeNotifier {
                         'description': p.description,
                         'dealer_name': p.dealerName,
                         'barcode_no': p.barcodeNo,
-                        // Only when not the default, so a project that has not run
-                        // add_product_stock_unit.sql still syncs every pcs product.
-                        if (p.unit != 'pcs') 'unit': p.unit,
+                        // Always sent (add_product_stock_unit.sql): sent only for
+                        // non-pcs units, a mixed batch filled the rest with NULL,
+                        // which the column refuses, and a unit set back to pcs
+                        // never reached the cloud.
+                        'unit': p.unit,
                       },
                     )
                     .toList(),
@@ -606,9 +608,11 @@ class ConnectivityService extends ChangeNotifier {
                         'hybrid_upi': t.hybridUpi,
                         'salesperson': t.salesperson,
                         'gst_billed': t.gstBilled,
-                        // Only when there is one, so bills keep uploading
-                        // before add_return_reason.sql has been run.
-                        if (t.reason.isNotEmpty) 'reason': t.reason,
+                        // Always sent (add_return_reason.sql): sent only when set,
+                        // a batch with one return filled the other bills' reason
+                        // with NULL, the column refused it, and the whole upload
+                        // failed on every try.
+                        'reason': t.reason,
                       },
                     )
                     .toList(),
@@ -1281,9 +1285,10 @@ class ConnectivityService extends ChangeNotifier {
       items: (items as List? ?? const [])
           .map((i) => PurchaseItem.fromMap(Map<String, dynamic>.from(i as Map)))
           .toList(),
-      createdAt:
-          DateTime.tryParse((r['created_at'] as String?) ?? '') ??
-          DateTime.now(),
+      createdAt: _shopTime(
+        DateTime.tryParse((r['created_at'] as String?) ?? '') ??
+            DateTime.now(),
+      ),
       // In the report unless the cloud says otherwise — including when the
       // column is absent because add_gst_purchase.sql has not been run.
       gstReport: r['gst_report'] != false,
@@ -1308,7 +1313,7 @@ class ConnectivityService extends ChangeNotifier {
       taxAmount: _asDouble(r['tax_amount']),
       total: _asDouble(r['total']),
       paymentMethod: r['payment_method'] as String,
-      createdAt: DateTime.parse(r['created_at'] as String),
+      createdAt: _shopTime(DateTime.parse(r['created_at'] as String)),
       balanceDue: _asDouble(r['balance_due']),
       hybridCash: _asDouble(r['hybrid_cash']),
       hybridUpi: _asDouble(r['hybrid_upi']),
@@ -1323,6 +1328,25 @@ class ConnectivityService extends ChangeNotifier {
     );
   }
 
+  /// A bill, purchase or customer time read back from the cloud, as the
+  /// shop's own clock time. The app uploads its clock time with no zone,
+  /// the cloud keeps it as if it were UTC, and the website reads it back
+  /// that way. Taken as real UTC here it moved 5 and a half hours on:
+  /// an 11:52 PM bill came back as 5:22 AM the next day and counted
+  /// under that day.
+  static DateTime _shopTime(DateTime t) => t.isUtc
+      ? DateTime(
+          t.year,
+          t.month,
+          t.day,
+          t.hour,
+          t.minute,
+          t.second,
+          t.millisecond,
+          t.microsecond,
+        )
+      : t;
+
   Customer _customerFromRow(Map<String, dynamic> r) => Customer(
     id: r['id'] as String,
     name: r['name'] as String,
@@ -1332,7 +1356,7 @@ class ConnectivityService extends ChangeNotifier {
     address: (r['address'] as String?)?.isEmpty == true
         ? null
         : r['address'] as String?,
-    createdAt: DateTime.parse(r['created_at'] as String),
+    createdAt: _shopTime(DateTime.parse(r['created_at'] as String)),
     synced: true,
   );
 
