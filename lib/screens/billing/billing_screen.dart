@@ -3573,6 +3573,8 @@ class _BillingScreenState extends State<BillingScreen> {
               );
             },
           ),
+          const SizedBox(width: 10),
+          _cartGstSwitch(),
         ],
       ),
     );
@@ -5022,7 +5024,7 @@ class _BillingScreenState extends State<BillingScreen> {
   /// showing it takes no number.
   Future<void> _refreshNextInvoice() async {
     try {
-      final n = await LocalDbService.nextInvoiceNumber();
+      final n = await _nextCartInvoiceNumber();
       if (mounted && n != _nextInvoicePreview) {
         setState(() => _nextInvoicePreview = n);
       }
@@ -14261,6 +14263,84 @@ class _BillingScreenState extends State<BillingScreen> {
   String? _pendingTxId;
   String _reserveTxId() => _pendingTxId ??= const Uuid().v4();
 
+  /// GST Bill for the bill being rung up: the switch beside the customer.
+  /// Picks the series its number comes from — 'INV/26-27/0001' on,
+  /// 'INV/0001' off — for Print Bill, the WhatsApp bill, the bottom bar and
+  /// Close Bill. Set only at Close Bill before, a bill sent on WhatsApp
+  /// first went out with a GST number it was then not saved under. Back on
+  /// for every new bill, as Close Bill's switch always started.
+  bool _cartGstBilled = true;
+
+  /// The next number in the series [_cartGstBilled] picks. A plain read,
+  /// like [LocalDbService.nextInvoiceNumber]: it takes no number.
+  Future<String> _nextCartInvoiceNumber() => _cartGstBilled
+      ? LocalDbService.nextInvoiceNumber()
+      : LocalDbService.nextNonGstInvoiceNumber();
+
+  void _setCartGst(bool on) {
+    if (_editingBill != null || on == _cartGstBilled) return;
+    setState(() {
+      _cartGstBilled = on;
+      // A number already taken for this bill came from the other series:
+      // the next print or send takes the latest one from this series.
+      _pendingInvoiceNumber = null;
+    });
+    _refreshNextInvoice();
+  }
+
+  /// The GST switch beside the customer fields. A pushed bill shows its own
+  /// and is locked, as on Close Bill.
+  Widget _cartGstSwitch() {
+    final editing = _editingBill;
+    final on = editing?.gstBilled ?? _cartGstBilled;
+    return Tooltip(
+      message: editing != null
+          ? 'A saved bill keeps its GST setting'
+          : on
+          ? 'GST bill — numbered INV/${LocalDbService.financialYear(DateTime.now())}/…'
+          : 'Not a GST bill — numbered INV/…, left out of the GST report',
+      waitDuration: const Duration(milliseconds: 400),
+      child: ExcludeFocus(
+        child: InkWell(
+          borderRadius: BorderRadius.circular(8),
+          onTap: editing != null ? null : () => _setCartGst(!on),
+          child: Container(
+            height: 42,
+            padding: const EdgeInsets.only(left: 10, right: 2),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              border: Border.all(color: AppColors.border),
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  'GST',
+                  style: GoogleFonts.inter(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: on ? AppColors.textDark : AppColors.textMuted,
+                  ),
+                ),
+                Transform.scale(
+                  scale: 0.7,
+                  child: Switch(
+                    value: on,
+                    onChanged: editing != null ? null : _setCartGst,
+                    activeTrackColor: AppColors.primary,
+                    activeThumbColor: Colors.white,
+                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   /// The cart watched by [_onCartChanged].
   CartProvider? _cartForTxId;
 
@@ -14356,6 +14436,12 @@ class _BillingScreenState extends State<BillingScreen> {
         return;
       }
       _pendingTxId = null;
+      // The next bill starts back as a GST bill (closed, cleared, or its
+      // lines all taken off), with the bottom bar's number to match.
+      if (hadItems && !_cartGstBilled) {
+        _cartGstBilled = true;
+        _refreshNextInvoice();
+      }
       // A pushed bill cleared, cancelled or saved is no longer being edited:
       // it and its number go too, so neither passes to the next sale, and
       // the discount goes back to a blank % for that sale (it came back as
@@ -17153,7 +17239,7 @@ class _BillingScreenState extends State<BillingScreen> {
     String docType = 'Invoice',
     bool toPrinter = false,
   }) async {
-    _pendingInvoiceNumber ??= await LocalDbService.nextInvoiceNumber();
+    _pendingInvoiceNumber ??= await _nextCartInvoiceNumber();
     _printRecord(
       _snapshotCart(cart, invoiceNumber: _pendingInvoiceNumber),
       docType: docType,
@@ -17226,7 +17312,7 @@ class _BillingScreenState extends State<BillingScreen> {
       // INV/26-27/00xx instead of the internal record id it used to fall
       // back to.
       if (sendWhatsApp) {
-        _pendingInvoiceNumber ??= await LocalDbService.nextInvoiceNumber();
+        _pendingInvoiceNumber ??= await _nextCartInvoiceNumber();
       }
       final snapshot = _snapshotCart(
         cart,
@@ -17761,7 +17847,8 @@ class _BillingScreenState extends State<BillingScreen> {
     // would move it into the other number series), and a credit bill starts
     // from what was already paid, so closing it can't quietly clear the debt.
     final editingBill = _editingBill;
-    bool gstBilled = editingBill?.gstBilled ?? true;
+    // Starts as the switch beside the customer left it.
+    bool gstBilled = editingBill?.gstBilled ?? _cartGstBilled;
     final paidDefault = editingBill != null && editingBill.isCredit
         ? (editingBill.amountPaid < cart.total
               ? editingBill.amountPaid
@@ -18291,9 +18378,18 @@ class _BillingScreenState extends State<BillingScreen> {
       return;
     }
     // Same invoice-number reuse and failure recovery as the confirm dialog.
+    // GST or not as the switch beside the customer says (a pushed bill
+    // keeps its own), and numbered in that series.
+    final gstBilled = editingBill?.gstBilled ?? _cartGstBilled;
+    final pending = _pendingInvoiceNumber;
     final String? invNum = editingBill != null
         ? editingBill.invoiceNumber
-        : _pendingInvoiceNumber ?? await LocalDbService.nextInvoiceNumber();
+        : pending != null &&
+              LocalDbService.isNonGstInvoice(pending) == !gstBilled
+        ? pending
+        : gstBilled
+        ? await LocalDbService.nextInvoiceNumber()
+        : await LocalDbService.nextNonGstInvoiceNumber();
     _pendingInvoiceNumber = null;
     final snapshot = _snapshotCart(
       cart,
@@ -18318,6 +18414,7 @@ class _BillingScreenState extends State<BillingScreen> {
           invoiceNumber: invNum,
           amountPaid: total,
           salesperson: _salesperson,
+          gstBilled: gstBilled,
           id: txId,
         );
       }
@@ -28230,7 +28327,13 @@ class _BillingScreenState extends State<BillingScreen> {
           // whole, above it.
           overlay: ValueListenableBuilder<int>(
             valueListenable: _toastTick,
-            builder: (_, _, _) => _buildToast(),
+            // The app's text style, as under the main screen: out here,
+            // above any Material, the message drew with Flutter's yellow
+            // underline.
+            builder: (vctx, _, _) => DefaultTextStyle(
+              style: Theme.of(vctx).textTheme.bodyMedium!,
+              child: _buildToast(),
+            ),
           ),
           child: Builder(builder: builder),
         ),
@@ -35560,30 +35663,126 @@ class _BillingScreenState extends State<BillingScreen> {
                       const SizedBox(width: 12),
                     ],
                     Expanded(
-                      child: ElevatedButton.icon(
-                        onPressed: () {
-                          Navigator.pop(ctx);
-                          // Straight to the default printer, standard receipt
-                          // layout, with any edits made here included.
-                          _printRecord(edited(), toPrinter: true);
-                        },
-                        icon: const Icon(Icons.print_outlined, size: 15),
-                        label: Text(
-                          'Print',
-                          style: GoogleFonts.inter(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w600,
+                      child: IntrinsicHeight(
+                       child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Expanded(
+                            child: ElevatedButton.icon(
+                              onPressed: () {
+                                Navigator.pop(ctx);
+                                // Straight to the default printer, standard
+                                // receipt layout, with any edits made here
+                                // included.
+                                _printRecord(edited(), toPrinter: true);
+                              },
+                              icon: const Icon(Icons.print_outlined, size: 15),
+                              label: Text(
+                                'Print',
+                                style: GoogleFonts.inter(
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: AppColors.primary,
+                                foregroundColor: Colors.white,
+                                padding: const EdgeInsets.symmetric(
+                                  vertical: 13,
+                                ),
+                                elevation: 0,
+                                shape: const RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.horizontal(
+                                    left: Radius.circular(10),
+                                  ),
+                                ),
+                              ),
+                            ),
                           ),
-                        ),
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: AppColors.primary,
-                          foregroundColor: Colors.white,
-                          padding: const EdgeInsets.symmetric(vertical: 13),
-                          elevation: 0,
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(10),
+                          const SizedBox(width: 1),
+                          // The other ways out for this bill as saved: the
+                          // WhatsApp e-bill sends this exact bill, its own
+                          // number and View Bill link, after it was closed.
+                          PopupMenuButton<String>(
+                            tooltip: 'More ways to send this bill',
+                            offset: const Offset(0, 48),
+                            color: Colors.white,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            onSelected: (v) {
+                              final r = edited();
+                              Navigator.pop(ctx);
+                              if (v == 'print') {
+                                _printRecord(r, toPrinter: true);
+                              } else {
+                                _sendInvoiceViaWhatsApp(
+                                  r,
+                                  (r.customerPhone ?? '').trim(),
+                                );
+                              }
+                            },
+                            itemBuilder: (_) => [
+                              PopupMenuItem(
+                                value: 'print',
+                                height: 40,
+                                child: Row(
+                                  children: [
+                                    const Icon(
+                                      Icons.print_outlined,
+                                      size: 17,
+                                      color: AppColors.textDark,
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Text(
+                                      'Print',
+                                      style: GoogleFonts.inter(
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w500,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              PopupMenuItem(
+                                value: 'whatsapp',
+                                height: 40,
+                                child: Row(
+                                  children: [
+                                    const Icon(
+                                      Icons.chat_bubble_outline_rounded,
+                                      size: 17,
+                                      color: Color(0xFF16A34A),
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Text(
+                                      'WhatsApp e-bill',
+                                      style: GoogleFonts.inter(
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w500,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                            child: Container(
+                              width: 40,
+                              decoration: const BoxDecoration(
+                                color: AppColors.primary,
+                                borderRadius: BorderRadius.horizontal(
+                                  right: Radius.circular(10),
+                                ),
+                              ),
+                              child: const Icon(
+                                Icons.keyboard_arrow_down_rounded,
+                                size: 20,
+                                color: Colors.white,
+                              ),
+                            ),
                           ),
-                        ),
+                        ],
+                      ),
                       ),
                     ),
                   ],
@@ -41896,10 +42095,39 @@ class _ContentAreaHost extends StatefulWidget {
 class _ContentAreaHostState extends State<_ContentAreaHost> {
   Rect? _rect;
 
+  // The content area moves without this page rebuilding — the update
+  // banner sliding in above it pushed it down, and the page covered the
+  // banner. So it is looked at again a few times a second; a move found
+  // that way is then followed frame by frame by the check after each build.
+  Timer? _watch;
+
+  @override
+  void initState() {
+    super.initState();
+    _watch = Timer.periodic(
+      const Duration(milliseconds: 200),
+      (_) => _check(Duration.zero),
+    );
+  }
+
+  @override
+  void dispose() {
+    _watch?.cancel();
+    super.dispose();
+  }
+
   Rect? _measure() {
     final box = widget.areaKey.currentContext?.findRenderObject();
     if (box is! RenderBox || !box.attached || !box.hasSize) return null;
-    return box.localToGlobal(Offset.zero) & box.size;
+    // Measured in the page's own space, not the screen's: the app is laid
+    // out on a 1512-wide canvas scaled to the window (main.dart), so screen
+    // pixels put the page too high and too small by that scale.
+    final space = Overlay.maybeOf(context)?.context.findRenderObject();
+    if (space is! RenderBox || !space.attached) return null;
+    return MatrixUtils.transformRect(
+      box.getTransformTo(space),
+      Offset.zero & box.size,
+    );
   }
 
   void _check(Duration _) {
