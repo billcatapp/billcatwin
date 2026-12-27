@@ -38,6 +38,10 @@ class ThermalPrinter {
   static const _gs = 0x1D;
   static const _lf = 0x0A;
 
+  /// The thermal templates that print in a style of their own (the layout
+  /// names buildReceipt acts on). Theme 1 to 5 print the standard receipt.
+  static const styledLayouts = ['Big Total', 'Paper Saver'];
+
   static List<int> _t(String s) {
     final out = <int>[];
     for (final r in s.runes) {
@@ -126,7 +130,14 @@ class ThermalPrinter {
     // The price of each line given free (saved at ₹0), by its place in
     // tx.items: printed under RATE, with FREE under AMT.
     Map<int, double> freeLinePrices = const {},
+    // One of [styledLayouts] prints that style. Anything else, every other
+    // layout name included, prints the standard receipt.
+    String layout = '',
   }) {
+    // Big Total: the amount alone on its line, as large as the paper takes.
+    final bigTotal = layout == 'Big Total';
+    // Paper Saver: the same lines without the blank ones between them.
+    final tight = layout == 'Paper Saver';
     final isRupee = currencySymbol == '₹';
     String money(double v) =>
         isRupee ? 'Rs ${v.toStringAsFixed(2)}' : '$currencySymbol${v.toStringAsFixed(2)}';
@@ -148,7 +159,7 @@ class ThermalPrinter {
       // Two feeds: the blank rows inside the logo are trimmed off now, so
       // without this the store name sits hard against the artwork.
       b.add(_lf);
-      b.add(_lf);
+      if (!tight) b.add(_lf);
     }
 
     if (storeName.isNotEmpty) {
@@ -161,20 +172,20 @@ class ThermalPrinter {
     }
     // A blank line between each, so the header reads as separate facts
     // rather than one dense block.
-    b.add(_lf);
+    if (!tight) b.add(_lf);
     for (final l in _wrap(storeAddress, width)) {
       if (l.isNotEmpty) _line(b, l);
     }
-    if (storeAddress.trim().isNotEmpty) b.add(_lf);
+    if (storeAddress.trim().isNotEmpty && !tight) b.add(_lf);
     if (storePhone.isNotEmpty) {
       _line(b, 'Phone: $storePhone');
-      b.add(_lf);
+      if (!tight) b.add(_lf);
     }
     if (storeGstin.isNotEmpty) {
       _line(b, 'GSTIN: $storeGstin');
-      b.add(_lf);
+      if (!tight) b.add(_lf);
     }
-    b.add(_lf);
+    if (!tight) b.add(_lf);
     b.addAll([_esc, 0x21, 0x08]); // bold
     _line(b, 'TAX INVOICE');
     b.addAll([_esc, 0x21, 0x00]);
@@ -186,7 +197,7 @@ class ThermalPrinter {
     const labelW = 12;
     void detail(String label, String value) {
       _line(b, '${label.padRight(labelW)}: $value');
-      b.add(_lf); // spaced, so each detail reads on its own
+      if (!tight) b.add(_lf); // spaced, so each detail reads on its own
     }
 
     final d = tx.createdAt;
@@ -259,7 +270,7 @@ class ThermalPrinter {
           'AMT'.padLeft(_amtW),
     );
     b.addAll([_esc, 0x21, 0x00]);
-    b.add(_lf);
+    if (!tight) b.add(_lf);
     var inclusiveSubtotal = 0.0;
     for (final (index, i) in tx.items.indexed) {
       final incl = lineInclusive(i);
@@ -279,7 +290,7 @@ class ThermalPrinter {
       for (final l in nameLines.skip(1)) {
         _line(b, l);
       }
-      b.add(_lf); // gap between items
+      if (!tight) b.add(_lf); // gap between items
     }
     _sep(b);
 
@@ -306,7 +317,21 @@ class ThermalPrinter {
     // ── Grand total — label bold, value big ──────────────────────────────
     const gtLabel = 'GRAND TOTAL';
     final gtValue = money(tx.total);
-    if (gtLabel.length + gtValue.length * 2 < width) {
+    if (bigTotal) {
+      // Label centred, the amount under it three times the size (twice, or
+      // plain bold, when that many characters would not fit the line).
+      final mul = gtValue.length * 3 <= width
+          ? 3
+          : (gtValue.length * 2 <= width ? 2 : 1);
+      b.addAll([_esc, 0x61, 0x01]); // center
+      b.addAll([_esc, 0x21, 0x08]); // bold
+      _line(b, gtLabel);
+      b.addAll([_gs, 0x21, ((mul - 1) << 4) | (mul - 1)]); // mul x width, height
+      _line(b, gtValue);
+      b.addAll([_gs, 0x21, 0x00]);
+      b.addAll([_esc, 0x21, 0x00]);
+      b.addAll([_esc, 0x61, 0x00]); // back to left justification
+    } else if (gtLabel.length + gtValue.length * 2 < width) {
       // Mixed sizes on one line: double-width chars occupy two columns.
       b.addAll([_esc, 0x21, 0x08]); // bold
       b.addAll(_t(gtLabel));
@@ -320,7 +345,7 @@ class ThermalPrinter {
       _line(b, _row(gtLabel, gtValue));
       b.addAll([_esc, 0x21, 0x00]);
     }
-    b.add(_lf); // model: payment row sits right under the total, no rule
+    if (!tight) b.add(_lf); // model: payment row sits right under the total, no rule
 
     // ── Payment ──────────────────────────────────────────────────────────
     _line(b, _row('Payment Method', tx.paymentMethod));

@@ -2163,6 +2163,26 @@ class LocalDbService {
     );
   }
 
+  /// Edits the discount of an already-saved bill whose tax was added on top
+  /// of its prices (made on a till set that way), with the tax and total
+  /// that discount gives. A plain row update, as
+  /// [updateTransactionPaymentAndTax] is: its lines and stock don't change.
+  /// Marked unsynced with a rev bump so it pushes to the cloud.
+  static Future<void> updateTransactionDiscount(
+    String id, {
+    required double discountAmount,
+    required double taxAmount,
+    required double total,
+    required String paymentMethod,
+  }) async {
+    final database = await db;
+    await database.rawUpdate(
+      'UPDATE transactions SET discount_amount = ?, tax_amount = ?, '
+      'total = ?, payment_method = ?, synced = 0, rev = rev + 1 WHERE id = ?',
+      [discountAmount, taxAmount, total, paymentMethod, id],
+    );
+  }
+
   /// Every unpaid credit bill's customer and the amount still owed, for the
   /// Customers page (its Credit Due total and due-customers filter). Read
   /// only; deleted bills don't count.

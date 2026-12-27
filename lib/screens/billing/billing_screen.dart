@@ -3,10 +3,12 @@ import 'dart:convert' show jsonEncode, jsonDecode, utf8;
 import 'dart:io';
 import 'dart:math' show max, min;
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 import 'package:archive/archive.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/gestures.dart' show DragStartBehavior, kTouchSlop;
 import 'package:flutter/rendering.dart' show ScrollDirection;
 import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
@@ -832,9 +834,7 @@ class _BillingScreenState extends State<BillingScreen> {
       _printOrientation = s['print_orientation'] ?? _printOrientation;
       final savedLayout = s['invoice_layout'] ?? _invoiceLayout;
       const _validLayouts = [
-        'Classic',
-        'Simple',
-        'Modern',
+        ...ReceiptPrinter.templateLayouts,
         'GST',
         'Landscape',
         'Theme 1',
@@ -842,6 +842,7 @@ class _BillingScreenState extends State<BillingScreen> {
         'Theme 3',
         'Theme 4',
         'Theme 5',
+        ...ThermalPrinter.styledLayouts,
       ];
       _invoiceLayout = _validLayouts.contains(savedLayout)
           ? savedLayout
@@ -2870,7 +2871,7 @@ class _BillingScreenState extends State<BillingScreen> {
         if (value == 'Customers') _loadReportCustomers();
         if (value == 'Inventory') _loadSoldByProduct();
       },
-      itemBuilder: (_) => ['Sales', 'Customers', 'Inventory', 'Dealers']
+      itemBuilder: (_) => ['Sales', 'Customers', 'Inventory', 'Dealers', 'Staff']
           .map(
             (v) => PopupMenuItem<String>(
               value: v,
@@ -2882,6 +2883,7 @@ class _BillingScreenState extends State<BillingScreen> {
                       'Sales' => Icons.bar_chart_rounded,
                       'Customers' => Icons.people_alt_outlined,
                       'Dealers' => Icons.local_shipping_outlined,
+                      'Staff' => Icons.badge_outlined,
                       _ => Icons.inventory_2_outlined,
                     },
                     size: 16,
@@ -3573,8 +3575,7 @@ class _BillingScreenState extends State<BillingScreen> {
               );
             },
           ),
-          const SizedBox(width: 10),
-          _cartGstSwitch(),
+          // The GST switch is on the TAX line below.
         ],
       ),
     );
@@ -5124,6 +5125,9 @@ class _BillingScreenState extends State<BillingScreen> {
             letterSpacing: 1.5,
           ),
         ),
+        const SizedBox(width: 8),
+        // GST Bill on or off, beside the tax it is about.
+        _cartGstSwitch(),
         const Spacer(),
         Text(
           _fmt(amount),
@@ -8726,10 +8730,10 @@ class _BillingScreenState extends State<BillingScreen> {
                           child: GestureDetector(
                             onTap: () => setState(() {
                               _editPrinterTab = t;
+                              // GST and Landscape are no longer offered, but
+                              // a shop already on one keeps it.
                               const reg = [
-                                'Classic',
-                                'Simple',
-                                'Modern',
+                                ...ReceiptPrinter.templateLayouts,
                                 'GST',
                                 'Landscape',
                               ];
@@ -8739,6 +8743,7 @@ class _BillingScreenState extends State<BillingScreen> {
                                 'Theme 3',
                                 'Theme 4',
                                 'Theme 5',
+                                ...ThermalPrinter.styledLayouts,
                               ];
                               final valid = t == 'Regular' ? reg : thm;
                               if (!valid.contains(_editInvoiceLayout)) {
@@ -8795,29 +8800,21 @@ class _BillingScreenState extends State<BillingScreen> {
                 const SizedBox(height: 12),
                 Builder(
                   builder: (context) {
-                    const reg = [
-                      'Classic',
-                      'Simple',
-                      'Modern',
-                      'GST',
-                      'Landscape',
-                    ];
+                    const reg = ReceiptPrinter.templateLayouts;
                     const thm = [
                       'Theme 1',
                       'Theme 2',
                       'Theme 3',
                       'Theme 4',
                       'Theme 5',
+                      ...ThermalPrinter.styledLayouts,
                     ];
                     final layouts = _editPrinterTab == 'Regular' ? reg : thm;
-                    return SizedBox(
-                      height: 100,
-                      child: ListView.separated(
-                        scrollDirection: Axis.horizontal,
-                        padding: const EdgeInsets.symmetric(horizontal: 2),
-                        itemCount: layouts.length,
-                        separatorBuilder: (_, __) => const SizedBox(width: 8),
-                        itemBuilder: (context, i) {
+                    // Four to a row, every template in view at once.
+                    return Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: List.generate(layouts.length, (i) {
                           final layout = layouts[i];
                           final selected = _editInvoiceLayout == layout;
                           return GestureDetector(
@@ -8833,7 +8830,7 @@ class _BillingScreenState extends State<BillingScreen> {
                             },
                             child: AnimatedContainer(
                               duration: const Duration(milliseconds: 140),
-                              width: 88,
+                              width: 84,
                               height: 100,
                               decoration: BoxDecoration(
                                 color: selected
@@ -8850,7 +8847,15 @@ class _BillingScreenState extends State<BillingScreen> {
                               child: Column(
                                 mainAxisAlignment: MainAxisAlignment.center,
                                 children: [
-                                  _layoutThumb(layout, selected: selected),
+                                  reg.contains(layout)
+                                      ? _templateThumb(
+                                          layout,
+                                          selected: selected,
+                                        )
+                                      : _layoutThumb(
+                                          layout,
+                                          selected: selected,
+                                        ),
                                   const SizedBox(height: 6),
                                   Padding(
                                     padding: const EdgeInsets.symmetric(
@@ -8873,8 +8878,7 @@ class _BillingScreenState extends State<BillingScreen> {
                               ),
                             ),
                           );
-                        },
-                      ),
+                        }),
                     );
                   },
                 ),
@@ -8962,11 +8966,27 @@ class _BillingScreenState extends State<BillingScreen> {
                               File(_editLogoPath),
                               width: 40,
                               height: 40,
-                              fit: BoxFit.cover,
+                              // Whole, as the bill prints it.
+                              fit: BoxFit.contain,
                               errorBuilder: (_, __, ___) => const SizedBox(),
                             ),
                           ),
                           const SizedBox(width: 8),
+                          Tooltip(
+                            message: 'Crop logo',
+                            child: MouseRegion(
+                              cursor: SystemMouseCursors.click,
+                              child: GestureDetector(
+                                onTap: _cropCurrentLogo,
+                                child: const Icon(
+                                  Icons.crop_rounded,
+                                  size: 16,
+                                  color: AppColors.primary,
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 10),
                           GestureDetector(
                             onTap: () => setState(() => _editLogoPath = ''),
                             child: Icon(
@@ -8983,10 +9003,12 @@ class _BillingScreenState extends State<BillingScreen> {
                               type: FileType.image,
                             );
                             if (r != null) {
-                              final copied =
-                                  await LocalDbService.copyImageToAppDir(
-                                    r.files.single.path!,
-                                  );
+                              // Cropped first, as on the Profile page.
+                              final copied = await _cropLogo(
+                                r.files.single.path!,
+                                fresh: true,
+                              );
+                              if (copied == null || !mounted) return;
                               setState(() => _editLogoPath = copied);
                             }
                           },
@@ -9507,9 +9529,263 @@ class _BillingScreenState extends State<BillingScreen> {
             line(16, 2.5),
           ],
         );
+      // The amount alone on its line, as large as the roll takes it.
+      case 'Big Total':
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            line(22, 2.5),
+            gap,
+            line(28, 1),
+            gap,
+            line(28, 1),
+            gap,
+            line(12, 1.5),
+            const SizedBox(height: 1.5),
+            line(30, 7),
+          ],
+        );
+      // The same lines with no blank ones between: a short receipt.
+      case 'Paper Saver':
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            line(20, 2),
+            for (int i = 0; i < 5; i++) ...[
+              const SizedBox(height: 1),
+              line(28, 1),
+            ],
+            const SizedBox(height: 1),
+            line(14, 2),
+            const SizedBox(height: 3),
+            // The cut, close under the last line.
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (int i = 0; i < 6; i++) ...[
+                  if (i > 0) const SizedBox(width: 2),
+                  Container(width: 3, height: 1, color: c),
+                ],
+              ],
+            ),
+          ],
+        );
       default:
         return line(32, 20);
     }
+  }
+
+  // A Regular template in miniature: its page drawn small, in its own
+  // colours, so the ten can be told apart at a glance.
+  Widget _templateThumb(String layout, {required bool selected}) {
+    const ink = Color(0xFF2B3038);
+    const soft = Color(0xFFC4C9D0);
+    const black = Color(0xFF111111);
+    const white = Colors.white;
+    // One mark on the 38 x 50 page: a filled bar, or an outlined box.
+    Widget r(
+      double l,
+      double t,
+      double w,
+      double h,
+      Color col, {
+      bool outline = false,
+    }) => Positioned(
+      left: l,
+      top: t,
+      width: w,
+      height: h,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: outline ? null : col,
+          border: outline ? Border.all(color: col, width: 0.6) : null,
+          borderRadius: BorderRadius.circular(0.6),
+        ),
+      ),
+    );
+    // The item lines: hairlines down the page.
+    List<Widget> rows(double from, int n, {double l = 3, double w = 32}) => [
+      for (var i = 0; i < n; i++) r(l, from + i * 3.2, w, 0.8, soft),
+    ];
+    // The sums at the bottom right, the total heaviest.
+    List<Widget> sums(double from) => [
+      r(24, from, 11, 0.8, soft),
+      r(24, from + 2.5, 11, 0.8, soft),
+      r(24, from + 5.2, 11, 1.6, ink),
+    ];
+    // The ruled grid Classic and Business print their lines in.
+    List<Widget> grid(double from) => [
+      for (var i = 1; i <= 3; i++) r(3, from + i * 3.2, 32, 0.6, black),
+      for (final x in const [7.0, 19.0, 25.0, 30.0])
+        r(x, from, 0.6, 9.6, black),
+    ];
+
+    final List<Widget> marks = switch (layout) {
+      'Professional' => [
+        r(3, 4, 6, 3.5, ink),
+        r(21, 4.4, 9, 2.2, ink),
+        r(31, 4.4, 4, 2.2, const Color(0xFF1B91EB)),
+        r(3, 11, 32, 9, black, outline: true),
+        r(13.6, 11, 0.6, 9, black),
+        r(24.3, 11, 0.6, 9, black),
+        for (final x in const [5.0, 15.6, 26.3]) ...[
+          r(x, 13, 6, 1.2, ink),
+          r(x, 15.6, 5, 0.8, soft),
+        ],
+        r(3, 20, 32, 14, black, outline: true),
+        r(3.3, 20.3, 31.4, 3, const Color(0xFFDADADA)),
+        ...rows(26, 2),
+        r(3, 44, 32, 0.6, soft),
+      ],
+      'Modern' => [
+        r(3, 4, 9, 2.6, ink),
+        r(13, 4.2, 4, 2.2, const Color(0xFF9AA2AB)),
+        r(29, 4, 6, 5, ink),
+        r(3, 8.5, 10, 0.8, soft),
+        r(3, 10.6, 8, 0.8, soft),
+        r(3, 14, 8, 1.4, ink),
+        r(20, 14, 8, 1.4, ink),
+        r(3, 19, 32, 4, const Color(0xFF373C45)),
+        ...rows(25.5, 3),
+        ...sums(37),
+      ],
+      'Simple' => [
+        r(14, 4, 10, 2.6, ink),
+        r(11, 8, 16, 0.8, soft),
+        r(3, 12, 15, 7, const Color(0xFFDCEFDF)),
+        r(20, 12, 15, 7, const Color(0xFFDCEFDF)),
+        r(3, 21.5, 32, 4, const Color(0xFF42A148)),
+        ...rows(28, 3),
+        ...sums(38.5),
+      ],
+      'Enterprise' => [
+        r(3, 4, 7, 4, ink),
+        r(24, 4.4, 7, 2.4, ink),
+        r(32, 4.5, 3, 2.2, const Color(0xFFFBA321)),
+        r(3, 11, 6, 1.2, const Color(0xFF15AAE0)),
+        r(14, 11, 6, 1.2, const Color(0xFF15AAE0)),
+        r(3, 13.6, 8, 0.8, soft),
+        r(14, 13.6, 8, 0.8, soft),
+        r(26, 11, 9, 0.8, soft),
+        r(26, 13.6, 9, 0.8, soft),
+        r(3.3, 18.3, 31.4, 3.2, const Color(0xFFCFEFFB)),
+        r(3, 18, 32, 12, ink, outline: true),
+        r(3, 21.5, 32, 0.5, ink),
+        for (final x in const [17.0, 23.0, 29.0]) r(x, 18, 0.5, 12, ink),
+        r(23, 33, 12, 9, ink, outline: true),
+        r(23.3, 37.6, 11.4, 2.6, const Color(0xFF15AAE0)),
+      ],
+      'Minimal' => [
+        r(0, 0, 38, 9, const Color(0xFFDDF3E3)),
+        r(3, 3.2, 8, 2.4, ink),
+        r(12, 3.3, 3.4, 2.2, const Color(0xFF12B859)),
+        r(19, 2.8, 9, 1.2, ink),
+        r(19, 5.2, 11, 0.8, soft),
+        for (final x in const [3.0, 14.5, 26.0]) ...[
+          r(x + 0.9, 12, 7, 3, const Color(0xFFDDF3E3)),
+          r(x, 12, 0.9, 3, const Color(0xFF17824A)),
+        ],
+        r(3, 18.5, 32, 4, const Color(0xFF0E9B4B)),
+        ...rows(25, 3),
+        r(24, 34.5, 11, 0.8, soft),
+        r(24, 37, 11, 1.6, ink),
+        r(0, 42, 38, 8, const Color(0xFFDDF3E3)),
+        r(3, 44, 14, 0.8, soft),
+        r(30, 43.5, 5, 5, ink),
+      ],
+      'Letter head' => [
+        r(3, 4, 7, 4, ink),
+        r(23, 4.4, 8, 2.4, ink),
+        r(32, 4.5, 3, 2.2, const Color(0xFFFBA321)),
+        for (final x in const [3.0, 14.5, 26.0]) ...[
+          r(x, 11, 7, 1.2, ink),
+          r(x, 13.6, 8, 0.8, soft),
+        ],
+        r(3, 18, 32, 3.6, const Color(0xFFE2E2E2)),
+        ...rows(24, 3),
+        r(22, 33.5, 13, 0.8, soft),
+        r(22, 36, 13, 3.4, const Color(0xFF0A7DC6)),
+      ],
+      'Classic' => [
+        r(3, 3, 32, 44, black, outline: true),
+        r(13, 5, 12, 1.6, ink),
+        r(10, 8, 18, 0.8, soft),
+        r(3, 11, 32, 0.6, black),
+        r(5, 12.6, 9, 1.6, ink),
+        r(3, 15.4, 32, 0.6, black),
+        r(21, 15.4, 0.6, 7, black),
+        r(3, 22.4, 32, 0.6, black),
+        ...grid(22.4),
+        r(3, 36, 32, 0.6, black),
+        r(3, 40.5, 32, 0.6, black),
+      ],
+      'Business' => [
+        r(3, 3, 32, 42, black, outline: true),
+        r(5, 5, 7, 3.5, ink),
+        r(24, 5.8, 9, 1.8, ink),
+        r(3, 10.5, 32, 0.6, black),
+        r(13.6, 10.5, 0.6, 8, black),
+        r(24.3, 10.5, 0.6, 8, black),
+        for (final x in const [5.0, 15.6, 26.3]) r(x, 12.6, 6, 1.2, ink),
+        r(3, 18.5, 32, 0.6, black),
+        ...grid(18.5),
+        r(3, 32.6, 32, 0.6, black),
+        r(3, 37.5, 32, 0.6, black),
+        r(11, 46.6, 16, 0.7, soft),
+      ],
+      'Print Friendly' => [
+        r(0, 0, 38, 19, const Color(0xFF2E81F7)),
+        r(3, 3, 9, 2, white),
+        r(3, 7, 6, 5, white),
+        r(11, 7.4, 9, 1.4, white),
+        r(11, 10, 10, 0.8, const Color(0xFFBFD8FF)),
+        r(24, 7.4, 8, 1.4, white),
+        r(24, 10, 9, 0.8, const Color(0xFFBFD8FF)),
+        r(3, 14, 32, 0.5, white),
+        r(3, 17, 32, 0.5, white),
+        r(3.3, 22.3, 31.4, 3.2, const Color(0xFFDCEAFF)),
+        r(3, 22, 32, 12, const Color(0xFF2E81F7), outline: true),
+        ...rows(28, 2, l: 5, w: 28),
+        r(23, 36.5, 12, 3.2, const Color(0xFF2E81F7)),
+        r(3, 43.5, 32, 3.4, soft, outline: true),
+      ],
+      'Crisp' => [
+        r(3, 4, 9, 2.6, ink),
+        r(13, 4.2, 4, 2.2, const Color(0xFFFBA321)),
+        r(29, 4, 6, 4, ink),
+        r(3, 8.5, 10, 0.8, soft),
+        for (final x in const [3.0, 20.0]) ...[
+          r(x, 11.5, 15, 7, soft, outline: true),
+          r(x + 1.5, 13, 5, 1, const Color(0xFF7D3CDF)),
+          r(x + 1.5, 15.2, 8, 1.4, ink),
+        ],
+        r(3, 21, 32, 4, const Color(0xFF7D3CDF)),
+        ...rows(27.5, 2),
+        r(3, 34.5, 18, 10, soft, outline: true),
+        r(4.5, 36, 6, 1, const Color(0xFF7D3CDF)),
+        r(15, 37.5, 4.5, 4.5, ink),
+        ...sums(36),
+      ],
+      _ => const [],
+    };
+    final edge = BorderRadius.circular(2);
+    return Container(
+      width: 38,
+      height: 50,
+      clipBehavior: Clip.antiAlias,
+      decoration: BoxDecoration(color: white, borderRadius: edge),
+      // Over the marks, so a band that runs to the page's edge stays framed.
+      foregroundDecoration: BoxDecoration(
+        borderRadius: edge,
+        border: Border.all(
+          color: selected ? AppColors.primary : const Color(0xFFCFCFD4),
+          width: selected ? 1 : 0.8,
+        ),
+      ),
+      child: Stack(children: marks),
+    );
   }
 
   // Receipt preview panel (Flutter-rendered, updates instantly)
@@ -12405,8 +12681,117 @@ class _BillingScreenState extends State<BillingScreen> {
       final path = r?.files.single.path;
       // Settings closed while the file dialog was open: it's not wanted now.
       if (path == null || !mounted || !_showSettings) return;
-      final copied = await LocalDbService.copyImageToAppDir(path);
-      if (!mounted || !_showSettings) return;
+      // Cropped first: the part kept is the logo everywhere.
+      final copied = await _cropLogo(path, fresh: true);
+      if (copied == null || !mounted || !_showSettings) return;
+      setState(() => _editLogoPath = copied);
+      final url = await _uploadLogoToCloud(copied);
+      if (url.isEmpty || !mounted) return;
+      if (_editLogoPath == copied) _editLogoUrl = url;
+      // Settings was left before the upload finished: give the saved logo
+      // its online link now, saving just that key.
+      if (!_showSettings && _logoPath == copied && _logoUrl != url) {
+        _logoUrl = url;
+        await LocalDbService.saveSettings({'logo_url': url});
+        ConnectivityService.instance.syncNow();
+      }
+    } finally {
+      _profileLogoBusy = false;
+    }
+  }
+
+  /// Opens the crop box on the picture at [src] and returns the path of the
+  /// part kept, saved in the app's folder; null when cancelled. [fresh]: a
+  /// picture just picked, copied whole when it's kept whole or can't be
+  /// opened to crop; otherwise null then, the logo left as it is.
+  Future<String?> _cropLogo(String src, {required bool fresh}) async {
+    final picture = await _LogoCropDialog.load(src);
+    // Settings left while the picture was being opened: not wanted now, and
+    // the box would open over the till.
+    if (!mounted || !_showSettings) {
+      picture?.image.dispose();
+      return null;
+    }
+    if (picture == null) {
+      if (fresh) return LocalDbService.copyImageToAppDir(src);
+      _showToast('Could not open the logo to crop it', isError: true);
+      return null;
+    }
+    final keep = await showDialog<Rect>(
+      context: context,
+      builder: (_) => _LogoCropDialog(picture: picture),
+    );
+    if (keep == null || !mounted) return null;
+    if (keep.left <= 0.0005 &&
+        keep.top <= 0.0005 &&
+        keep.right >= 0.9995 &&
+        keep.bottom >= 0.9995) {
+      return fresh ? LocalDbService.copyImageToAppDir(src) : null;
+    }
+    // A small box stays up until the part kept is written, so Back can't be
+    // pressed before the new logo is in place.
+    final nav = Navigator.of(context, rootNavigator: true);
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => AlertDialog(
+        backgroundColor: Colors.white,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+        ),
+        content: SizedBox(
+          width: 240,
+          child: Row(
+            children: [
+              const SizedBox(
+                width: 22,
+                height: 22,
+                child: CircularProgressIndicator(strokeWidth: 2.5),
+              ),
+              const SizedBox(width: 16),
+              Text(
+                'Saving the logo…',
+                style: GoogleFonts.inter(
+                  fontSize: 13,
+                  color: AppColors.textDark,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    try {
+      return await _LogoCropDialog.save(src, keep);
+    } catch (_) {
+      if (mounted) _showToast('Could not crop the logo', isError: true);
+      return null;
+    } finally {
+      if (nav.mounted) nav.pop();
+    }
+  }
+
+  /// Crops the logo in Settings. The cropped copy is uploaded right away
+  /// for online bills, as a newly picked one is, and becomes the store's
+  /// logo when Settings is left.
+  Future<void> _cropCurrentLogo() async {
+    final src = _editLogoPath;
+    // A logo still being picked or saved: said, rather than nothing at all.
+    if (_profileLogoBusy) {
+      _showToast('Still saving the logo — try again in a moment');
+      return;
+    }
+    if (src.isEmpty) return;
+    _profileLogoBusy = true;
+    try {
+      final copied = await _cropLogo(src, fresh: false);
+      // Settings left, or another logo chosen, meanwhile: not wanted now.
+      if (copied == null ||
+          !mounted ||
+          !_showSettings ||
+          _editLogoPath != src) {
+        return;
+      }
       setState(() => _editLogoPath = copied);
       final url = await _uploadLogoToCloud(copied);
       if (url.isEmpty || !mounted) return;
@@ -12566,6 +12951,36 @@ class _BillingScreenState extends State<BillingScreen> {
                         color: AppColors.textMuted,
                       ),
                     ),
+                    // Cut the logo's empty border off, so it shows and
+                    // prints larger.
+                    if (hasLogo) ...[
+                      const SizedBox(height: 6),
+                      MouseRegion(
+                        cursor: SystemMouseCursors.click,
+                        child: GestureDetector(
+                          onTap: _cropCurrentLogo,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(
+                                Icons.crop_rounded,
+                                size: 15,
+                                color: AppColors.primary,
+                              ),
+                              const SizedBox(width: 5),
+                              Text(
+                                'Crop logo',
+                                style: GoogleFonts.inter(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: AppColors.primary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -14263,7 +14678,7 @@ class _BillingScreenState extends State<BillingScreen> {
   String? _pendingTxId;
   String _reserveTxId() => _pendingTxId ??= const Uuid().v4();
 
-  /// GST Bill for the bill being rung up: the switch beside the customer.
+  /// GST Bill for the bill being rung up: the switch on the cart's TAX line.
   /// Picks the series its number comes from — 'INV/26-27/0001' on,
   /// 'INV/0001' off — for Print Bill, the WhatsApp bill, the bottom bar and
   /// Close Bill. Set only at Close Bill before, a bill sent on WhatsApp
@@ -14288,8 +14703,8 @@ class _BillingScreenState extends State<BillingScreen> {
     _refreshNextInvoice();
   }
 
-  /// The GST switch beside the customer fields. A pushed bill shows its own
-  /// and is locked, as on Close Bill.
+  /// The GST switch on the cart's TAX line, with no box round it. A pushed
+  /// bill shows its own and is locked, as on Close Bill.
   Widget _cartGstSwitch() {
     final editing = _editingBill;
     final on = editing?.gstBilled ?? _cartGstBilled;
@@ -14302,35 +14717,35 @@ class _BillingScreenState extends State<BillingScreen> {
       waitDuration: const Duration(milliseconds: 400),
       child: ExcludeFocus(
         child: InkWell(
-          borderRadius: BorderRadius.circular(8),
+          borderRadius: BorderRadius.circular(6),
           onTap: editing != null ? null : () => _setCartGst(!on),
-          child: Container(
-            height: 42,
-            padding: const EdgeInsets.only(left: 10, right: 2),
-            decoration: BoxDecoration(
-              color: Colors.white,
-              border: Border.all(color: AppColors.border),
-              borderRadius: BorderRadius.circular(8),
-            ),
+          child: Padding(
+            padding: const EdgeInsets.only(left: 4, right: 2),
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
                 Text(
                   'GST',
                   style: GoogleFonts.inter(
-                    fontSize: 12,
+                    fontSize: 10,
                     fontWeight: FontWeight.w700,
+                    letterSpacing: 1.2,
                     color: on ? AppColors.textDark : AppColors.textMuted,
                   ),
                 ),
-                Transform.scale(
-                  scale: 0.7,
-                  child: Switch(
-                    value: on,
-                    onChanged: editing != null ? null : _setCartGst,
-                    activeTrackColor: AppColors.primary,
-                    activeThumbColor: Colors.white,
-                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                const SizedBox(width: 2),
+                // Shrunk as a whole (not just drawn smaller), so the TAX
+                // line stays about as tall as the lines round it.
+                SizedBox(
+                  height: 24,
+                  child: FittedBox(
+                    child: Switch(
+                      value: on,
+                      onChanged: editing != null ? null : _setCartGst,
+                      activeTrackColor: AppColors.primary,
+                      activeThumbColor: Colors.white,
+                      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
                   ),
                 ),
               ],
@@ -14605,6 +15020,70 @@ class _BillingScreenState extends State<BillingScreen> {
   /// original ([_editingBill]) — same id, number, date and e-bill link — with
   /// its stock swapped in one step. Lines keep the price and tax rate the
   /// bill charged; the discount comes back as the amount it took off.
+  /// [t]'s lines as cart lines, priced and taxed as the bill charged them:
+  /// the same rules [_pushBillToCart] loads a bill by, for the bill
+  /// window's discount edit, which works its new tax and total out in a cart
+  /// of its own.
+  List<CartItem> _cartLinesForBill(TransactionRecord t) {
+    final anyRated = t.items.any((i) => i.taxPercent > 0);
+    var unratedRate = -1.0;
+    if (!anyRated && t.taxAmount.abs() >= 0.005) {
+      final net = t.subtotal - t.discountAmount;
+      final base = t.total - net <= -0.5 ? t.total : net;
+      final rate = base.abs() < 0.005 ? double.nan : t.taxAmount / base * 100;
+      unratedRate = rate.isFinite && rate > 0 && rate <= 100
+          ? double.parse(rate.toStringAsFixed(2))
+          : 0;
+    }
+    final lines = <CartItem>[];
+    for (final i in t.items) {
+      final pIdx = _products.indexWhere((p) => p.id == i.productId);
+      final base = pIdx >= 0 ? _products[pIdx] : null;
+      final product = Product(
+        id: i.productId,
+        name: i.productName,
+        description: i.description,
+        price: i.price,
+        buyingPrice: base?.buyingPrice ?? 0,
+        taxPercent: i.taxPercent > 0
+            ? i.taxPercent
+            : (anyRated ? -1 : unratedRate),
+        hsnCode: base?.hsnCode ?? '',
+        category: base?.category ?? '',
+        emoji: base?.emoji ?? '',
+        sku: base?.sku ?? '',
+        stock: (base?.stock ?? 0) + (i.variantId == null ? i.quantity : 0),
+        barcodeNo: base?.barcodeNo ?? '',
+        dealerName: base?.dealerName ?? '',
+        purchaseDate: base?.purchaseDate ?? '',
+        gstPurchase: base?.gstPurchase ?? true,
+      );
+      ProductVariant? variant;
+      final vid = i.variantId;
+      if (vid != null) {
+        final vs = _variantsByProduct[i.productId] ?? const <ProductVariant>[];
+        final vIdx = vs.indexWhere((v) => v.id == vid);
+        variant = vIdx >= 0
+            ? vs[vIdx].copyWith(
+                price: i.price,
+                stock: vs[vIdx].stock + i.quantity,
+              )
+            : ProductVariant(
+                id: vid,
+                productId: i.productId,
+                label: i.variantLabel ?? '',
+                price: i.price,
+                stock: i.quantity,
+              );
+      }
+      lines.add(
+        CartItem(product: product, variant: variant, quantity: i.quantity)
+          ..unitCodes.addAll(i.unitCodes),
+      );
+    }
+    return lines;
+  }
+
   Future<void> _pushBillToCart(TransactionRecord t) async {
     final cart = context.read<CartProvider>();
     if (cart.items.isNotEmpty) {
@@ -17329,7 +17808,9 @@ class _BillingScreenState extends State<BillingScreen> {
       if (ctx.mounted) Navigator.pop(ctx);
       // Building the PDF is heavy: start it once the panel has finished
       // closing, so the close animation runs smoothly.
-      await route?.completed;
+      // Only when [route] is the panel: Enter passes the screen's context,
+      // whose route never completes, so waiting on it stopped the print.
+      if (route is PopupRoute) await route.completed;
       if (sendToPrinter) {
         _printCurrentBill(cart, docType: docType, toPrinter: true);
       }
@@ -17781,6 +18262,8 @@ class _BillingScreenState extends State<BillingScreen> {
               for (final (index, item) in tx.items.indexed)
                 index: ?_freeLinePrice(tx.items, item),
             },
+            // Big Total and Paper Saver print in their own style.
+            layout: _invoiceLayout,
           );
           final printed = ThermalPrinter.rawPrint(target.name, escBytes);
           if (printed) return; // printed via ESC/POS
@@ -34392,7 +34875,7 @@ class _BillingScreenState extends State<BillingScreen> {
                   ),
                   // Only Sales covers a period; Customers, Inventory and
                   // Dealers show no date under their title.
-                  if (_reportView == 'Sales')
+                  if (_reportView == 'Sales' || _reportView == 'Staff')
                     Text(
                       _salesPeriodTitle(),
                       style: GoogleFonts.inter(
@@ -34404,7 +34887,7 @@ class _BillingScreenState extends State<BillingScreen> {
                 ],
               ),
               const Spacer(),
-              if (_reportView == 'Sales') ...[
+              if (_reportView == 'Sales' || _reportView == 'Staff') ...[
                 // ‹ Today ›: the day before / after the one shown.
                 _dayStepBtn(
                   Icons.chevron_left_rounded,
@@ -34436,6 +34919,8 @@ class _BillingScreenState extends State<BillingScreen> {
             _buildCustomersReport()
           else if (_reportView == 'Dealers')
             _buildDealersReport()
+          else if (_reportView == 'Staff')
+            _buildStaffReport()
           else
             _buildInventoryReport(),
         ],
@@ -34987,6 +35472,368 @@ class _BillingScreenState extends State<BillingScreen> {
     );
   }
 
+  // ── Staff sub-view ─────────────────────────────────────────────────────────
+
+  /// The bills of the period the Sales page shows — the same lists, so the
+  /// Staff total always matches Sales for the same period.
+  List<TransactionRecord> _staffPeriodTx() {
+    switch (_reportSalesPeriod) {
+      case 'Custom':
+        return _customTxList;
+      case 'Today':
+        return _txListToday;
+      case 'This Week':
+        return _txListWeek;
+    }
+    return _txListMonth;
+  }
+
+  /// Sales by the person saved as "Billed by" on each bill. A return counts
+  /// against whoever took the return. Bills with no name are left out. Read-only: nothing here changes a bill.
+  Widget _buildStaffReport() {
+    final txList = _staffPeriodTx();
+    final buying = {for (final p in _products) p.id: p.buyingPrice};
+
+    // name → [bills, sales, returns, profit, cash, upi, card]
+    final rows = <String, List<double>>{};
+    final billsOf = <String, List<TransactionRecord>>{};
+    for (final t in txList) {
+      // Only bills with a "Billed by" name; the rest belong to no one.
+      final name = t.salesperson.trim();
+      if (name.isEmpty) continue;
+      final r = rows.putIfAbsent(name, () => List.filled(7, 0.0));
+      billsOf.putIfAbsent(name, () => []).add(t);
+      if (t.isReturn) {
+        r[2] += t.total;
+      } else {
+        r[0] += 1;
+        r[1] += t.total;
+      }
+      // Same rule as the Sales page's Profit: bill total less buying cost,
+      // GST left in. A return comes out negative, taking its profit back.
+      r[3] += t.total -
+          t.items.fold(
+            0.0,
+            (a, i) => a + (buying[i.productId] ?? 0) * i.quantity,
+          );
+      switch (t.paymentMethod) {
+        case 'cash':
+          r[4] += t.total;
+          break;
+        case 'upi':
+          r[5] += t.total;
+          break;
+        case 'card':
+          r[6] += t.total;
+          break;
+        case 'hybrid':
+          // Split as the Sales page does; a hybrid bill with no stored split
+          // is left out of these three, as it is from Cash / Bank there.
+          if (t.total != 0 &&
+              (t.hybridCash + t.hybridUpi - t.total).abs() < 0.01) {
+            r[4] += t.hybridCash;
+            r[5] += t.hybridUpi;
+          }
+          break;
+      }
+    }
+
+    // Ranked: whoever billed the most (net sales) first.
+    final names = rows.keys.toList()
+      ..sort((a, b) {
+        final na = rows[a]![1] + rows[a]![2];
+        final nb = rows[b]![1] + rows[b]![2];
+        return nb.compareTo(na);
+      });
+
+    String money(double v) =>
+        v < 0 ? '-${_fmt(v.abs())}' : _fmt(v);
+    String short(double v) => v < 0
+        ? '-${_moneyFmt(_currencySymbol, v.abs()).replaceAll(RegExp(r'\.00$'), '')}'
+        : _moneyFmt(_currencySymbol, v).replaceAll(RegExp(r'\.00$'), '');
+
+    final total = List.filled(7, 0.0);
+    for (final r in rows.values) {
+      for (var i = 0; i < 7; i++) {
+        total[i] += r[i];
+      }
+    }
+
+    Widget cell(
+      String text, {
+      int flex = 2,
+      bool right = true,
+      bool bold = false,
+      Color? color,
+    }) => Expanded(
+      flex: flex,
+      child: Text(
+        text,
+        textAlign: right ? TextAlign.right : TextAlign.left,
+        overflow: TextOverflow.ellipsis,
+        style: GoogleFonts.inter(
+          fontSize: 12.5,
+          fontWeight: bold ? FontWeight.w700 : FontWeight.w500,
+          color: color ?? AppColors.textDark,
+        ),
+      ),
+    );
+
+    Widget line(String name, List<double> r, {bool isTotal = false}) {
+      final net = r[1] + r[2];
+      final bills = r[0].round();
+      return Row(
+        children: [
+          cell(name, flex: 3, right: false, bold: true),
+          cell('$bills', flex: 1, bold: isTotal),
+          cell(money(r[1]), bold: isTotal),
+          cell(
+            money(r[2]),
+            bold: isTotal,
+            color: r[2] < 0 ? AppColors.error : AppColors.textMuted,
+          ),
+          cell(money(net), bold: true),
+          cell(
+            money(r[3]),
+            bold: isTotal,
+            color: r[3] < 0 ? AppColors.error : AppColors.accent,
+          ),
+          cell(
+            isTotal ? '' : (bills > 0 ? money(net / bills) : '—'),
+            bold: isTotal,
+          ),
+          cell(
+            '${short(r[4])} / ${short(r[5])} / ${short(r[6])}',
+            flex: 4,
+            color: AppColors.textMuted,
+          ),
+        ],
+      );
+    }
+
+    return Container(
+      padding: const EdgeInsets.all(24),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'Sales by staff',
+            style: GoogleFonts.manrope(
+              fontSize: 15,
+              fontWeight: FontWeight.w700,
+              color: AppColors.textDark,
+            ),
+          ),
+          Text(
+            'Ranked by sales, by the "Billed by" name on each bill · click a '
+            'name for their bills',
+            style: GoogleFonts.inter(
+              fontSize: 12,
+              fontWeight: FontWeight.w300,
+              color: AppColors.textMuted,
+            ),
+          ),
+          const SizedBox(height: 16),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
+            child: Row(
+              children: [
+                Expanded(flex: 3, child: _dashColHeader('STAFF')),
+                Expanded(flex: 1, child: _dashColHeader('BILLS', right: true)),
+                Expanded(flex: 2, child: _dashColHeader('SALES', right: true)),
+                Expanded(
+                  flex: 2,
+                  child: _dashColHeader('RETURNS', right: true),
+                ),
+                Expanded(
+                  flex: 2,
+                  child: _dashColHeader('NET SALES', right: true),
+                ),
+                Expanded(flex: 2, child: _dashColHeader('PROFIT', right: true)),
+                Expanded(
+                  flex: 2,
+                  child: _dashColHeader('AVG BILL', right: true),
+                ),
+                Expanded(
+                  flex: 4,
+                  child: _dashColHeader('CASH / UPI / CARD', right: true),
+                ),
+              ],
+            ),
+          ),
+          const Divider(height: 1, color: AppColors.border),
+          if (names.isEmpty)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 32),
+              child: Center(
+                child: Text(
+                  'No bills in this period',
+                  style: GoogleFonts.inter(
+                    fontSize: 13,
+                    color: AppColors.textMuted,
+                  ),
+                ),
+              ),
+            )
+          else ...[
+            for (final (rank, n) in names.indexed) ...[
+              InkWell(
+                onTap: () => _showStaffBills(n, billsOf[n]!),
+                borderRadius: BorderRadius.circular(6),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 4,
+                    vertical: 12,
+                  ),
+                  child: line('${rank + 1}.  $n', rows[n]!),
+                ),
+              ),
+              const Divider(height: 1, color: AppColors.border),
+            ],
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 12),
+              child: line('Total', total, isTotal: true),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  /// One person's bills for the period; a bill opens as it does on Sales.
+  void _showStaffBills(String name, List<TransactionRecord> bills) {
+    String fmtWhen(DateTime dt) {
+      final h = dt.hour % 12 == 0 ? 12 : dt.hour % 12;
+      final m = dt.minute.toString().padLeft(2, '0');
+      return '${_fmtDMY(dt)} · $h:$m ${dt.hour < 12 ? 'AM' : 'PM'}';
+    }
+
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => Dialog(
+        backgroundColor: Colors.white,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        child: SizedBox(
+          width: 560,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(24, 20, 12, 8),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '$name · ${bills.length} '
+                        'bill${bills.length == 1 ? '' : 's'}',
+                        overflow: TextOverflow.ellipsis,
+                        style: GoogleFonts.manrope(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                          color: AppColors.textDark,
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.close_rounded, size: 18),
+                      color: AppColors.textMuted,
+                      onPressed: () => Navigator.of(ctx).pop(),
+                    ),
+                  ],
+                ),
+              ),
+              const Divider(height: 1, color: AppColors.border),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 420),
+                child: SingleChildScrollView(
+                  child: Column(
+                    children: [
+                      for (final t in bills) ...[
+                        InkWell(
+                          onTap: () => _showTransactionDetail(t),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 24,
+                              vertical: 12,
+                            ),
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  flex: 3,
+                                  child: Text(
+                                    fmtWhen(t.createdAt),
+                                    style: GoogleFonts.inter(
+                                      fontSize: 12,
+                                      color: AppColors.textMuted,
+                                    ),
+                                  ),
+                                ),
+                                Expanded(
+                                  flex: 3,
+                                  child: Text(
+                                    t.displayInvoice,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: GoogleFonts.inter(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                      color: AppColors.primary,
+                                    ),
+                                  ),
+                                ),
+                                Expanded(
+                                  flex: 3,
+                                  child: Text(
+                                    (t.customerName?.isNotEmpty == true)
+                                        ? t.customerName!
+                                        : 'WALK IN',
+                                    overflow: TextOverflow.ellipsis,
+                                    style: GoogleFonts.inter(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w500,
+                                      color: AppColors.textDark,
+                                    ),
+                                  ),
+                                ),
+                                Expanded(
+                                  flex: 2,
+                                  child: Text(
+                                    t.total < 0
+                                        ? '-${_fmt(t.total.abs())}'
+                                        : _fmt(t.total),
+                                    textAlign: TextAlign.right,
+                                    style: GoogleFonts.inter(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w700,
+                                      color: t.total < 0
+                                          ? AppColors.error
+                                          : AppColors.textDark,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                        const Divider(height: 1, color: AppColors.border),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 8),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   /// Colour-coded status shown as a bubble under the invoice number in the
   /// sales list. The palette carries all five states the shop cares about;
   /// today a record resolves to PAID / RETURN / EXCHANGE from its invoice
@@ -35032,9 +35879,9 @@ class _BillingScreenState extends State<BillingScreen> {
   }
 
   void _showTransactionDetail(TransactionRecord t) {
-    // Editable on the spot: payment method and tax. Every change is saved
-    // immediately (unsynced + rev bump) and the dialog keeps showing the
-    // edited values.
+    // The pencil at the top edits the payment method and the discount. Save
+    // keeps them (unsynced + rev bump), as do Save & Print and Save &
+    // WhatsApp e-bill, which then send the bill as saved.
     var payMethod = t.paymentMethod;
     var taxAmount = t.taxAmount;
     var total = t.total;
@@ -35046,10 +35893,226 @@ class _BillingScreenState extends State<BillingScreen> {
         '$h:${dt.minute.toString().padLeft(2, '0')} ${dt.hour < 12 ? 'AM' : 'PM'}';
     final invoiceNo = t.displayInvoice;
 
+    // The discount, changed with the pencil on its row. The new tax and
+    // total are worked out in a cart of its own holding this bill's lines,
+    // as Push to cart would, and Save & Print saves it over the bill the
+    // way Close Bill saves a pushed one: same number, date and payment.
+    final discCtrl = TextEditingController();
+    var discPct = false;
+    var discSaving = false;
+    // Editing, opened with the pencil at the top: the payment method's menu
+    // and the discount's box, with Cancel and Save below.
+    var editing = false;
+    CartProvider? probe;
+    TransactionRecord? stored;
+    // A bill with its tax added on top of its prices (made on a till set
+    // that way): the cart can't hold it, so the new discount comes off its
+    // subtotal here, with the tax worked out again at the same rate on what
+    // is left and added on top, as the bill did. Paise kept, as it had them.
+    var discOnTop = false;
+    final now = DateTime.now();
+    final olderMonth = dt.year != now.year || dt.month != now.month;
+
     showDialog(
       context: context,
       builder: (dialogCtx) => StatefulBuilder(
         builder: (ctx, setLocal) {
+          double r2(double v) => (v * 100).roundToDouble() / 100;
+
+          // The discount typed, in rupees, for a tax-on-top bill.
+          double onTopDiscount() {
+            final s = stored!;
+            var v = double.tryParse(discCtrl.text.trim()) ?? 0;
+            if (v < 0) v = 0;
+            if (discPct) return r2(s.subtotal * (v > 100 ? 100 : v) / 100);
+            return v > s.subtotal ? s.subtotal : v;
+          }
+
+          // Its tax at the same rate on what is left after the discount.
+          double onTopTax(double discount) {
+            final s = stored!;
+            final net0 = s.subtotal - s.discountAmount;
+            return r2(s.taxAmount * (s.subtotal - discount) / net0);
+          }
+
+          bool discPending() => discOnTop
+              ? (onTopDiscount() - stored!.discountAmount).abs() > 0.005
+              : probe != null &&
+                    (probe!.discountAmount - stored!.discountAmount).abs() >
+                        0.005;
+
+          void applyDisc() {
+            final p = probe;
+            if (p == null) return;
+            var v = double.tryParse(discCtrl.text.trim()) ?? 0;
+            if (v < 0) v = 0;
+            if (discPct && v > 100) v = 100;
+            p.discountType = discPct ? DiscountType.percent : DiscountType.fixed;
+            p.discountValue = v;
+          }
+
+          Future<void> openDiscount() async {
+            if (t.isCredit) {
+              _showToast(
+                'A credit bill still has a balance owed — use Push to cart '
+                'to change its discount',
+                isError: true,
+              );
+              return;
+            }
+            if (payMethod == 'hybrid') {
+              _showToast(
+                'A hybrid bill needs its cash and UPI split again — use Push '
+                'to cart to change its discount',
+                isError: true,
+              );
+              return;
+            }
+            // The bill as stored now, under the same rules as Push to cart.
+            final all = await LocalDbService.getTransactions();
+            // Cancelled while the bill was being read.
+            if (!ctx.mounted || !editing) return;
+            final idx = all.indexWhere((r) => r.id == t.id);
+            if (idx < 0) {
+              _showToast('$invoiceNo was deleted', isError: true);
+              return;
+            }
+            final s = all[idx];
+            if (_alreadyReturned(s, all).isNotEmpty) {
+              _showToast(
+                "$invoiceNo has a return or exchange against it, so its "
+                "discount can't be changed",
+                isError: true,
+              );
+              return;
+            }
+            if (!s.priceIncludesTax) {
+              final net0 = s.subtotal - s.discountAmount;
+              // Only when its total is exactly that: what is left plus its
+              // tax. Anything else (a hand round-off) would not survive.
+              if (net0 <= 0.005 ||
+                  (net0 + s.taxAmount - s.total).abs() > 0.01) {
+                _showToast(
+                  "$invoiceNo's total can't be worked out again, so its "
+                  "discount can't be changed here",
+                  isError: true,
+                );
+                return;
+              }
+              setLocal(() {
+                stored = s;
+                discOnTop = true;
+                discPct = false;
+                discCtrl.text = s.discountAmount > 0
+                    ? s.discountAmount.toStringAsFixed(2)
+                    : '';
+              });
+              return;
+            }
+            if (s.total > (s.subtotal - s.discountAmount).roundToDouble() +
+                0.005) {
+              _showToast(
+                "$invoiceNo's total can't be worked out again as the till "
+                "would, so its discount can't be changed here",
+                isError: true,
+              );
+              return;
+            }
+            final p = CartProvider()
+              ..taxRate = context.read<CartProvider>().taxRate;
+            p.loadBill(
+              lines: _cartLinesForBill(s),
+              discount: s.discountAmount,
+              method: PaymentMethod.values.firstWhere(
+                (m) => m.name == s.paymentMethod,
+                orElse: () => PaymentMethod.cash,
+              ),
+              name: s.customerName ?? '',
+              phone: s.customerPhone ?? '',
+            );
+            if (s.total > 0 && s.total < p.rawTotal.roundToDouble()) {
+              p.setRoundedTotal(s.total);
+            }
+            // Its tax as saved must come out the same before anything is
+            // changed, or saving would change more than the discount.
+            if ((p.taxAmount - s.taxAmount).abs() > 0.01 ||
+                (p.total - s.total).abs() > 0.005) {
+              p.dispose();
+              _showToast(
+                "$invoiceNo's tax can't be worked out again as the till "
+                "would, so its discount can't be changed here",
+                isError: true,
+              );
+              return;
+            }
+            setLocal(() {
+              stored = s;
+              probe = p;
+              discPct = false;
+              discCtrl.text = s.discountAmount > 0
+                  ? s.discountAmount.toStringAsFixed(2)
+                  : '';
+            });
+          }
+
+          /// Saves the new discount over the bill; the bill as saved now,
+          /// or null if it could not be saved.
+          Future<TransactionRecord?> saveDiscount() async {
+            final p = probe;
+            final s = stored;
+            if (s == null || (p == null && !discOnTop)) return null;
+            // A payment changed in the header meanwhile is saved at once;
+            // this save keeps it.
+            if (payMethod == 'hybrid') {
+              _showToast(
+                'A hybrid bill needs its cash and UPI split again — use Push '
+                'to cart to change its discount',
+                isError: true,
+              );
+              return null;
+            }
+            setLocal(() => discSaving = true);
+            try {
+              if (discOnTop) {
+                // Tax on top: only the three figures change; its lines,
+                // and so its stock, stay as they are.
+                final d = onTopDiscount();
+                final tax = onTopTax(d);
+                await LocalDbService.updateTransactionDiscount(
+                  s.id,
+                  discountAmount: d,
+                  taxAmount: tax,
+                  total: r2(s.subtotal - d + tax),
+                  paymentMethod: payMethod,
+                );
+                await ConnectivityService.instance.refreshUnsyncedCount();
+                if (ConnectivityService.instance.isOnline) {
+                  ConnectivityService.instance.syncNow();
+                }
+              } else {
+                p!.paymentMethod = PaymentMethod.values.firstWhere(
+                  (m) => m.name == payMethod,
+                  orElse: () => PaymentMethod.cash,
+                );
+                await p.replaceBill(original: s);
+              }
+            } catch (e) {
+              if (ctx.mounted) setLocal(() => discSaving = false);
+              _showToast('Could not save the bill: $e', isError: true);
+              return null;
+            }
+            final all = await LocalDbService.getTransactions();
+            final i = all.indexWhere((r) => r.id == s.id);
+            _loadDashboardData();
+            if (_reportSalesPeriod == 'Custom' && _customSalesRange != null) {
+              _applyCustomRange(
+                _customSalesRange!.start,
+                _customSalesRange!.end,
+                _customPeriodLabel,
+              );
+            }
+            return i < 0 ? null : all[i];
+          }
           final payLabel =
               {
                 'cash': 'Cash',
@@ -35091,6 +36154,97 @@ class _BillingScreenState extends State<BillingScreen> {
             _loadDashboardData();
           }
 
+          // What the window shows: the new discount's figures while one is
+          // being typed, otherwise the bill as saved.
+          final pend = discPending();
+          // Print or WhatsApp e-bill: a new discount, or a new payment
+          // method, is saved over the bill first, and the bill as saved is
+          // what goes out. 'save' keeps the changes without sending.
+          Future<void> finish(String how) async {
+            var r = edited();
+            if (discPending()) {
+              final saved = await saveDiscount();
+              if (saved == null) return;
+              r = saved;
+            } else if (payMethod != t.paymentMethod) {
+              try {
+                await persist();
+              } catch (e) {
+                _showToast('Could not save the bill: $e', isError: true);
+                return;
+              }
+              // A day picked with the arrows, or a custom range, is read
+              // again too, so the list shows the new payment method.
+              if (_reportSalesPeriod == 'Custom' &&
+                  _customSalesRange != null) {
+                _applyCustomRange(
+                  _customSalesRange!.start,
+                  _customSalesRange!.end,
+                  _customPeriodLabel,
+                );
+              }
+            }
+            if (ctx.mounted) Navigator.pop(ctx);
+            if (how == 'print') {
+              _printRecord(r, toPrinter: true);
+            } else if (how == 'whatsapp') {
+              _sendInvoiceViaWhatsApp(r, (r.customerPhone ?? '').trim());
+            } else {
+              _showToast('$invoiceNo saved');
+            }
+          }
+
+          // The pencil at the top: the payment method's menu, and the
+          // discount's box where this bill's discount can change.
+          void startEdit() {
+            setLocal(() => editing = true);
+            if (!t.isReturn && t.total >= 0) openDiscount();
+          }
+
+          // Cancel: the bill as saved, nothing kept.
+          void cancelEdit() => setLocal(() {
+            editing = false;
+            payMethod = t.paymentMethod;
+            probe?.dispose();
+            probe = null;
+            discOnTop = false;
+            discCtrl.clear();
+          });
+
+          // Save: the new payment method and discount, without sending the
+          // bill. Nothing changed just ends editing.
+          void saveEdit() {
+            if (!discPending() && payMethod == t.paymentMethod) {
+              cancelEdit();
+              return;
+            }
+            finish('save');
+          }
+
+          final onTopD = pend && discOnTop ? onTopDiscount() : 0.0;
+          final onTopT = pend && discOnTop ? onTopTax(onTopD) : 0.0;
+          final shownDiscount = !pend
+              ? t.discountAmount
+              : discOnTop
+              ? onTopD
+              : probe!.discountAmount;
+          final shownTax = !pend
+              ? taxAmount
+              : discOnTop
+              ? onTopT
+              : probe!.taxAmount;
+          final shownTotal = !pend
+              ? total
+              : discOnTop
+              ? r2(t.subtotal - onTopD + onTopT)
+              : probe!.total;
+          // The discount typed in place looks as the bill's discount line.
+          final discStyle = GoogleFonts.inter(
+            fontSize: 13,
+            fontWeight: FontWeight.w500,
+            color: Colors.green,
+          );
+
           return Dialog(
         backgroundColor: Colors.white,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
@@ -35119,107 +36273,173 @@ class _BillingScreenState extends State<BillingScreen> {
                           ),
                           const SizedBox(height: 4),
                           Text(
-                            // Appended rather than given its own line, so a
-                            // bill with no salesperson reads exactly as it
-                            // did before.
-                            (t.salesperson.isEmpty
-                                    ? '$dateStr · $timeStr'
-                                    : '$dateStr · $timeStr\nBilled by: ${t.salesperson}') +
-                                (t.reason.isEmpty ? '' : '\nReason: ${t.reason}'),
+                            '$dateStr · $timeStr',
                             style: GoogleFonts.inter(
                               fontSize: 12,
                               color: AppColors.textMuted,
                             ),
                           ),
-                        ],
-                      ),
-                    ),
-                    // Tap to change the payment method; saved immediately.
-                    PopupMenuButton<String>(
-                      tooltip: 'Change payment method',
-                      offset: const Offset(0, 34),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(10),
-                      ),
-                      color: Colors.white,
-                      elevation: 4,
-                      onSelected: (v) {
-                        setLocal(() => payMethod = v);
-                        persist();
-                      },
-                      itemBuilder: (_) => [
-                        for (final m in [
-                          'cash',
-                          'card',
-                          'upi',
-                          // Hybrid needs a cash/UPI split, which an edit
-                          // can't invent — only keep it if it already was.
-                          if (t.paymentMethod == 'hybrid') 'hybrid',
-                        ])
-                          PopupMenuItem<String>(
-                            value: m,
-                            height: 38,
+                          // Who billed it, and how it was paid beside that:
+                          // a menu while editing with the pencil.
+                          SizedBox(
+                            height: 24,
                             child: Row(
                               children: [
-                                Expanded(
+                                // A long name or payment is cut short with
+                                // "…" rather than running out of the box.
+                                Flexible(
                                   child: Text(
-                                    {
-                                      'cash': 'Cash',
-                                      'card': 'Card',
-                                      'upi': 'UPI/QR',
-                                      'hybrid': 'Hybrid',
-                                    }[m]!,
+                                    t.salesperson.isEmpty
+                                        ? 'Payment: '
+                                        : 'Billed by: ${t.salesperson}  ·  ',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
                                     style: GoogleFonts.inter(
-                                      fontSize: 13,
-                                      fontWeight: m == payMethod
-                                          ? FontWeight.w700
-                                          : FontWeight.w500,
-                                      color: m == payMethod
-                                          ? AppColors.primary
-                                          : AppColors.textDark,
+                                      fontSize: 12,
+                                      color: AppColors.textMuted,
                                     ),
                                   ),
                                 ),
-                                if (m == payMethod)
-                                  const Icon(
-                                    Icons.check_rounded,
-                                    size: 15,
-                                    color: AppColors.primary,
+                                if (!editing)
+                                  Flexible(
+                                    child: Text(
+                                      payLabel,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: GoogleFonts.inter(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w600,
+                                        color: AppColors.textDark,
+                                      ),
+                                    ),
+                                  )
+                                else
+                                  // Kept when Save is pressed.
+                                  Flexible(
+                                    child: PopupMenuButton<String>(
+                                    tooltip: 'Change payment method',
+                                    offset: const Offset(0, 26),
+                                    shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(10),
+                                    ),
+                                    color: Colors.white,
+                                    elevation: 4,
+                                    enabled: !discSaving,
+                                    onSelected: (v) =>
+                                        setLocal(() => payMethod = v),
+                                    itemBuilder: (_) => [
+                                      for (final m in [
+                                        'cash',
+                                        'card',
+                                        'upi',
+                                        // Hybrid needs a cash/UPI split,
+                                        // which an edit can't invent — only
+                                        // keep it if it already was.
+                                        if (t.paymentMethod == 'hybrid')
+                                          'hybrid',
+                                      ])
+                                        PopupMenuItem<String>(
+                                          value: m,
+                                          height: 38,
+                                          child: Row(
+                                            children: [
+                                              Expanded(
+                                                child: Text(
+                                                  {
+                                                    'cash': 'Cash',
+                                                    'card': 'Card',
+                                                    'upi': 'UPI/QR',
+                                                    'hybrid': 'Hybrid',
+                                                  }[m]!,
+                                                  style: GoogleFonts.inter(
+                                                    fontSize: 13,
+                                                    fontWeight: m == payMethod
+                                                        ? FontWeight.w700
+                                                        : FontWeight.w500,
+                                                    color: m == payMethod
+                                                        ? AppColors.primary
+                                                        : AppColors.textDark,
+                                                  ),
+                                                ),
+                                              ),
+                                              if (m == payMethod)
+                                                const Icon(
+                                                  Icons.check_rounded,
+                                                  size: 15,
+                                                  color: AppColors.primary,
+                                                ),
+                                            ],
+                                          ),
+                                        ),
+                                    ],
+                                    // The payment as it reads, with an arrow
+                                    // for its menu: no box.
+                                    child: Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                        vertical: 3,
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Flexible(
+                                            child: Text(
+                                              payLabel,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: GoogleFonts.inter(
+                                                fontSize: 12,
+                                                fontWeight: FontWeight.w600,
+                                                color: AppColors.textDark,
+                                              ),
+                                            ),
+                                          ),
+                                          const SizedBox(width: 2),
+                                          const Icon(
+                                            Icons.keyboard_arrow_down_rounded,
+                                            size: 15,
+                                            color: AppColors.textDark,
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
                                   ),
                               ],
                             ),
                           ),
-                      ],
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 5,
-                        ),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFFEEF2FF),
-                          borderRadius: BorderRadius.circular(20),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
+                          if (t.reason.isNotEmpty)
                             Text(
-                              payLabel,
+                              'Reason: ${t.reason}',
                               style: GoogleFonts.inter(
                                 fontSize: 12,
-                                fontWeight: FontWeight.w600,
-                                color: AppColors.primary,
+                                color: AppColors.textMuted,
                               ),
                             ),
-                            const SizedBox(width: 2),
-                            const Icon(
-                              Icons.keyboard_arrow_down_rounded,
-                              size: 15,
-                              color: AppColors.primary,
-                            ),
-                          ],
-                        ),
+                        ],
                       ),
                     ),
+                    // The pencil: the payment method and the discount, both
+                    // edited together and kept with Save.
+                    if (!editing)
+                      Tooltip(
+                        message: 'Edit payment and discount',
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(8),
+                          onTap: startEdit,
+                          child: Container(
+                            padding: const EdgeInsets.all(7),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFEEF2FF),
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: const Icon(
+                              Icons.edit_outlined,
+                              size: 16,
+                              color: AppColors.primary,
+                            ),
+                          ),
+                        ),
+                      ),
                   ],
                 ),
               ),
@@ -35412,20 +36632,193 @@ class _BillingScreenState extends State<BillingScreen> {
                       'Subtotal',
                       '${_fmt(t.subtotal)}',
                     ),
-                    if (t.discountAmount > 0)
-                      _txDetailRow(
-                        'Discount',
-                        '-${_fmt(t.discountAmount)}',
-                        valueColor: Colors.green,
+                    // Discount; after the pencil at the top it is typed in
+                    // place (not on a return or exchange), as ₹ or %, as in
+                    // the cart.
+                    if (probe == null && !discOnTop)
+                      Row(
+                        children: [
+                          Expanded(
+                            child: _txDetailRow(
+                              'Discount',
+                              t.discountAmount > 0
+                                  ? '-${_fmt(t.discountAmount)}'
+                                  : _fmt(0),
+                              valueColor: t.discountAmount > 0
+                                  ? Colors.green
+                                  : null,
+                            ),
+                          ),
+                        ],
+                      )
+                    else ...[
+                      // As in the cart: the % / ₹ switch beside the label,
+                      // and the discount typed straight into where it shows,
+                      // with no box and no line. Back to the bill as saved is
+                      // Cancel, below.
+                      Row(
+                        children: [
+                          Text(
+                            'Discount',
+                            style: GoogleFonts.inter(
+                              fontSize: 13,
+                              color: AppColors.textMuted,
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          // Part of the figure's tap region, so switching
+                          // kind keeps the cursor in the figure.
+                          TextFieldTapRegion(
+                            child: Container(
+                              height: 28,
+                              padding: const EdgeInsets.all(2),
+                              decoration: BoxDecoration(
+                                color: AppColors.surfaceVariant,
+                                borderRadius: BorderRadius.circular(6),
+                                border: Border.all(color: AppColors.border),
+                              ),
+                              child: Row(
+                                children: [
+                                  for (final pct in [true, false])
+                                    GestureDetector(
+                                      onTap: discSaving
+                                          ? null
+                                          : () => setLocal(() {
+                                              discPct = pct;
+                                              applyDisc();
+                                            }),
+                                      child: Container(
+                                        width: 26,
+                                        height: 22,
+                                        alignment: Alignment.center,
+                                        decoration: BoxDecoration(
+                                          color: discPct == pct
+                                              ? Colors.white
+                                              : Colors.transparent,
+                                          borderRadius:
+                                              BorderRadius.circular(4),
+                                          boxShadow: discPct == pct
+                                              ? [
+                                                  BoxShadow(
+                                                    color: AppColors.primary
+                                                        .withValues(
+                                                          alpha: 0.1,
+                                                        ),
+                                                    blurRadius: 2,
+                                                  ),
+                                                ]
+                                              : null,
+                                          border: discPct == pct
+                                              ? Border.all(
+                                                  color: AppColors.border
+                                                      .withValues(
+                                                        alpha: 0.5,
+                                                      ),
+                                                )
+                                              : null,
+                                        ),
+                                        child: Text(
+                                          pct ? '%' : _currencySymbol,
+                                          style: GoogleFonts.inter(
+                                            fontSize: 11,
+                                            fontWeight: discPct == pct
+                                                ? FontWeight.w700
+                                                : FontWeight.w500,
+                                            color: discPct == pct
+                                                ? AppColors.primary
+                                                : AppColors.textMuted
+                                                      .withValues(
+                                                        alpha: 0.6,
+                                                      ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          const Spacer(),
+                          _FitFigure(
+                            child: TextField(
+                              controller: discCtrl,
+                              autofocus: true,
+                              enabled: !discSaving,
+                              textAlign: TextAlign.right,
+                              keyboardType:
+                                  const TextInputType.numberWithOptions(
+                                    decimal: true,
+                                  ),
+                              inputFormatters: [
+                                FilteringTextInputFormatter.allow(
+                                  RegExp(r'^\d*\.?\d{0,2}'),
+                                ),
+                              ],
+                              onChanged: (_) => setLocal(applyDisc),
+                              style: discStyle,
+                              decoration: InputDecoration(
+                                isDense: true,
+                                hintText: '0',
+                                hintStyle: discStyle.copyWith(
+                                  color: AppColors.textMuted,
+                                ),
+                                prefixText: discPct
+                                    ? '-'
+                                    : '-$_currencySymbol',
+                                prefixStyle: discStyle,
+                                suffixText: discPct ? '%' : null,
+                                suffixStyle: discStyle,
+                                contentPadding: const EdgeInsets.symmetric(
+                                  vertical: 6,
+                                ),
+                                border: InputBorder.none,
+                                enabledBorder: InputBorder.none,
+                                focusedBorder: InputBorder.none,
+                                disabledBorder: InputBorder.none,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
-                    _txDetailRow('Tax ($_taxLabel)', _fmt(taxAmount)),
+                      // The new discount in rupees, when the figure typed
+                      // doesn't say it: a %, or more than the bill (it stops
+                      // at the bill's amount).
+                      if (pend &&
+                          (discPct ||
+                              (shownDiscount -
+                                          (double.tryParse(
+                                                discCtrl.text.trim(),
+                                              ) ??
+                                              0))
+                                      .abs() >
+                                  0.005))
+                        _txDetailRow(
+                          'New discount',
+                          '-${_fmt(shownDiscount)}',
+                          valueColor: Colors.green,
+                        ),
+                      if (olderMonth)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 2, bottom: 4),
+                          child: Text(
+                            'This bill is from an earlier month. If that '
+                            "month's GST return is filed, its figures will "
+                            'change.',
+                            style: GoogleFonts.inter(
+                              fontSize: 11.5,
+                              color: const Color(0xFFB45309),
+                            ),
+                          ),
+                        ),
+                    ],
+                    _txDetailRow('Tax ($_taxLabel)', _fmt(shownTax)),
                     // Rounded down by hand in the cart's ROUND OFF box: the
                     // same line, and the same ₹0.50 rule, as the printed bill
                     // (the automatic nearest-rupee rounding isn't shown).
-                    if (total - (t.subtotal - t.discountAmount) <= -0.5)
+                    if (shownTotal - (t.subtotal - shownDiscount) <= -0.5)
                       _txDetailRow(
                         'Round off',
-                        '-${_fmt((t.subtotal - t.discountAmount) - total)}',
+                        '-${_fmt((t.subtotal - shownDiscount) - shownTotal)}',
                       ),
                     const SizedBox(height: 6),
                     Row(
@@ -35441,7 +36834,7 @@ class _BillingScreenState extends State<BillingScreen> {
                           ),
                         ),
                         Text(
-                          '${_fmt(total)}',
+                          _fmt(shownTotal),
                           style: GoogleFonts.manrope(
                             fontSize: 16,
                             fontWeight: FontWeight.w800,
@@ -35459,7 +36852,7 @@ class _BillingScreenState extends State<BillingScreen> {
                           for (final p in _products) p.id: p.buyingPrice,
                         };
                         final profit =
-                            total -
+                            shownTotal -
                             t.items.fold(
                               0.0,
                               (a, i) =>
@@ -35483,6 +36876,145 @@ class _BillingScreenState extends State<BillingScreen> {
                 ),
               ),
               // ── Actions ──────────────────────────────────────────────────
+              // Editing with the pencil: Cancel, and Save with the ways to
+              // send the bill as saved under its arrow.
+              if (editing)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton(
+                          onPressed: discSaving ? null : cancelEdit,
+                          style: OutlinedButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(vertical: 13),
+                            side: const BorderSide(color: AppColors.border),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                          ),
+                          child: Text(
+                            'Cancel',
+                            style: GoogleFonts.inter(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w500,
+                              color: AppColors.textMuted,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: IntrinsicHeight(
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Expanded(
+                                child: ElevatedButton.icon(
+                                  onPressed: discSaving ? null : saveEdit,
+                                  icon: const Icon(
+                                    Icons.check_rounded,
+                                    size: 16,
+                                  ),
+                                  label: Text(
+                                    'Save',
+                                    style: GoogleFonts.inter(
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                  style: ElevatedButton.styleFrom(
+                                    backgroundColor: AppColors.primary,
+                                    foregroundColor: Colors.white,
+                                    padding: const EdgeInsets.symmetric(
+                                      vertical: 13,
+                                    ),
+                                    elevation: 0,
+                                    shape: const RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.horizontal(
+                                        left: Radius.circular(10),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 1),
+                              PopupMenuButton<String>(
+                                tooltip: 'Save and send this bill',
+                                offset: const Offset(0, 48),
+                                color: Colors.white,
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                enabled: !discSaving,
+                                onSelected: finish,
+                                itemBuilder: (_) => [
+                                  PopupMenuItem(
+                                    value: 'print',
+                                    height: 40,
+                                    child: Row(
+                                      children: [
+                                        const Icon(
+                                          Icons.print_outlined,
+                                          size: 17,
+                                          color: AppColors.textDark,
+                                        ),
+                                        const SizedBox(width: 10),
+                                        Text(
+                                          'Save & Print',
+                                          style: GoogleFonts.inter(
+                                            fontSize: 13,
+                                            fontWeight: FontWeight.w500,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  PopupMenuItem(
+                                    value: 'whatsapp',
+                                    height: 40,
+                                    child: Row(
+                                      children: [
+                                        const Icon(
+                                          Icons.chat_bubble_outline_rounded,
+                                          size: 17,
+                                          color: Color(0xFF16A34A),
+                                        ),
+                                        const SizedBox(width: 10),
+                                        Text(
+                                          'Save & WhatsApp e-bill',
+                                          style: GoogleFonts.inter(
+                                            fontSize: 13,
+                                            fontWeight: FontWeight.w500,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                                child: Container(
+                                  width: 40,
+                                  decoration: const BoxDecoration(
+                                    color: AppColors.primary,
+                                    borderRadius: BorderRadius.horizontal(
+                                      right: Radius.circular(10),
+                                    ),
+                                  ),
+                                  child: const Icon(
+                                    Icons.keyboard_arrow_down_rounded,
+                                    size: 20,
+                                    color: Colors.white,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              if (!editing)
               Padding(
                 padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
                 child: Row(
@@ -35669,16 +37201,15 @@ class _BillingScreenState extends State<BillingScreen> {
                         children: [
                           Expanded(
                             child: ElevatedButton.icon(
-                              onPressed: () {
-                                Navigator.pop(ctx);
-                                // Straight to the default printer, standard
-                                // receipt layout, with any edits made here
-                                // included.
-                                _printRecord(edited(), toPrinter: true);
-                              },
+                              // Straight to the default printer, standard
+                              // receipt layout, with any edits made here
+                              // included — a new discount saved first.
+                              onPressed: discSaving
+                                  ? null
+                                  : () => finish('print'),
                               icon: const Icon(Icons.print_outlined, size: 15),
                               label: Text(
-                                'Print',
+                                pend ? 'Save & Print' : 'Print',
                                 style: GoogleFonts.inter(
                                   fontSize: 14,
                                   fontWeight: FontWeight.w600,
@@ -35710,18 +37241,8 @@ class _BillingScreenState extends State<BillingScreen> {
                             shape: RoundedRectangleBorder(
                               borderRadius: BorderRadius.circular(10),
                             ),
-                            onSelected: (v) {
-                              final r = edited();
-                              Navigator.pop(ctx);
-                              if (v == 'print') {
-                                _printRecord(r, toPrinter: true);
-                              } else {
-                                _sendInvoiceViaWhatsApp(
-                                  r,
-                                  (r.customerPhone ?? '').trim(),
-                                );
-                              }
-                            },
+                            enabled: !discSaving,
+                            onSelected: finish,
                             itemBuilder: (_) => [
                               PopupMenuItem(
                                 value: 'print',
@@ -35794,7 +37315,11 @@ class _BillingScreenState extends State<BillingScreen> {
           );
         },
       ),
-    );
+    ).then((_) {
+      // The discount's own cart, and its box, go with the window.
+      probe?.dispose();
+      discCtrl.dispose();
+    });
   }
 
   Future<void> _deleteTransaction(String id, {bool restoreStock = false}) async {
@@ -42680,4 +44205,835 @@ class _CalendarPeriodPickerState extends State<_CalendarPeriodPicker> {
       children: cells,
     );
   }
+}
+
+/// A logo picture opened in the crop box: a copy small enough to draw
+/// smoothly, the picture's own size in pixels, and where the logo itself
+/// sits in it, the empty border round it left out, as fractions of that size.
+class _LogoPicture {
+  _LogoPicture(this.image, this.size, this.logo);
+
+  final ui.Image image;
+  final Size size;
+  final Rect logo;
+}
+
+/// What a drag in the crop box holds: the box itself, one of its corners or
+/// sides, or the picture outside it, to draw a new box.
+enum _CropGrip {
+  move,
+  topLeft,
+  top,
+  topRight,
+  right,
+  bottomRight,
+  bottom,
+  bottomLeft,
+  left,
+  draw,
+}
+
+/// Settings' crop box for the store logo. It opens round the logo itself,
+/// the empty border left out, so the logo prints and shows as large as its
+/// space allows. Drag the box to move it, a corner or side to size it, or
+/// the picture outside it to draw a new one. Pops the part kept, as
+/// fractions of the picture's width and height, or null when cancelled.
+class _LogoCropDialog extends StatefulWidget {
+  const _LogoCropDialog({required this.picture});
+
+  final _LogoPicture picture;
+
+  /// [path] opened for the box, or null when it can't be read as a picture.
+  static Future<_LogoPicture?> load(String path) async {
+    ui.Image? image;
+    try {
+      final bytes = await File(path).readAsBytes();
+      var width = 0, height = 0;
+      final codec = await ui.instantiateImageCodecWithSize(
+        await ui.ImmutableBuffer.fromUint8List(bytes),
+        getTargetSize: (w, h) {
+          width = w;
+          height = h;
+          // At most 1400 pixels along its longer side: plenty to crop by
+          // eye, and light to draw while the box is dragged.
+          final s = min(1.0, 1400 / max(w, h));
+          return s < 1
+              ? ui.TargetImageSize(
+                  width: max(1, (w * s).round()),
+                  height: max(1, (h * s).round()),
+                )
+              : const ui.TargetImageSize();
+        },
+      );
+      final frame = await codec.getNextFrame();
+      codec.dispose();
+      image = frame.image;
+      if (width <= 0 || height <= 0) {
+        image.dispose();
+        return null;
+      }
+      final px = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+      return _LogoPicture(
+        image,
+        Size(width.toDouble(), height.toDouble()),
+        px == null
+            ? const Rect.fromLTRB(0, 0, 1, 1)
+            : logoBounds(
+                px.buffer.asUint8List(px.offsetInBytes, px.lengthInBytes),
+                image.width,
+                image.height,
+              ),
+      );
+    } catch (_) {
+      image?.dispose();
+      return null;
+    }
+  }
+
+  /// Where the logo sits in a picture of [w] x [h] pixels, [px] (RGBA, four
+  /// bytes each): the smallest box round everything that isn't background,
+  /// with a little room, as fractions of the picture. The background is
+  /// what at least two corners are, see-through or white; a picture with a
+  /// background of any other colour is kept whole.
+  static Rect logoBounds(Uint8List px, int w, int h) {
+    const whole = Rect.fromLTRB(0, 0, 1, 1);
+    if (w < 2 || h < 2 || px.length < w * h * 4) return whole;
+    bool clear(int o) => px[o + 3] < 16;
+    bool white(int o) =>
+        px[o + 3] > 240 && px[o] > 235 && px[o + 1] > 235 && px[o + 2] > 235;
+    final corners = [0, (w - 1) * 4, (h - 1) * w * 4, (h * w - 1) * 4];
+    final bool Function(int) empty;
+    if (corners.where(clear).length >= 2) {
+      empty = clear;
+    } else if (corners.where(white).length >= 2) {
+      empty = (o) => clear(o) || white(o);
+    } else {
+      return whole;
+    }
+    var left = w, right = -1, top = h, bottom = -1;
+    for (var y = 0; y < h; y++) {
+      final row = y * w * 4;
+      for (var x = 0; x < w; x++) {
+        if (empty(row + x * 4)) continue;
+        if (x < left) left = x;
+        if (x > right) right = x;
+        if (y < top) top = y;
+        bottom = y;
+      }
+    }
+    // Nothing but background: all of it.
+    if (right < 0) return whole;
+    // A little room round the logo, so it doesn't touch the edge.
+    final room = max(
+      1,
+      (max(right - left + 1, bottom - top + 1) * 0.03).round(),
+    );
+    final l = max(0, left - room), t = max(0, top - room);
+    final r = min(w, right + 1 + room), b = min(h, bottom + 1 + room);
+    // Hardly any border to cut: the picture as it is.
+    if (r - l >= w * 0.97 && b - t >= h * 0.97) return whole;
+    return Rect.fromLTRB(l / w, t / h, r / w, b / h);
+  }
+
+  /// The part [keep] (fractions, as the box gives it) of the picture at
+  /// [path], saved as a PNG in the app's own folder; returns its path. Kept
+  /// at up to 1000 pixels along its longer side: sharp on any bill (its
+  /// logo boxes are at most about 200 points wide, and a receipt 512 dots),
+  /// quick to read each time a bill is made, and a small file to put online.
+  static Future<String> save(String path, Rect keep) async {
+    final bytes = await File(path).readAsBytes();
+    final codec = await ui.instantiateImageCodecWithSize(
+      await ui.ImmutableBuffer.fromUint8List(bytes),
+      getTargetSize: (w, h) {
+        final long = max(keep.width * w, keep.height * h);
+        final s = min(1.0, min(1000 / max(long, 1.0), 6000 / max(w, h)));
+        return s < 1
+            ? ui.TargetImageSize(
+                width: max(1, (w * s).round()),
+                height: max(1, (h * s).round()),
+              )
+            : const ui.TargetImageSize();
+      },
+    );
+    final frame = await codec.getNextFrame();
+    codec.dispose();
+    final image = frame.image;
+    final w = image.width.toDouble(), h = image.height.toDouble();
+    // Whole pixels, so a picture kept at its own size is copied exactly.
+    // At least one pixel inside the picture, however small it is.
+    final l = min(w - 1, (keep.left * w).roundToDouble());
+    final t = min(h - 1, (keep.top * h).roundToDouble());
+    final src = Rect.fromLTRB(
+      l,
+      t,
+      min(w, max((keep.right * w).roundToDouble(), l + 1)),
+      min(h, max((keep.bottom * h).roundToDouble(), t + 1)),
+    );
+    final recorder = ui.PictureRecorder();
+    Canvas(recorder).drawImageRect(
+      image,
+      src,
+      Offset.zero & src.size,
+      Paint()..filterQuality = FilterQuality.high,
+    );
+    final picture = recorder.endRecording();
+    final cut = await picture.toImage(src.width.toInt(), src.height.toInt());
+    picture.dispose();
+    image.dispose();
+    final png = await cut.toByteData(format: ui.ImageByteFormat.png);
+    cut.dispose();
+    if (png == null) throw StateError('The cropped logo could not be made');
+    final dir = await Directory.systemTemp.createTemp('billcat_logo');
+    try {
+      final file = File('${dir.path}${Platform.pathSeparator}logo.png');
+      await file.writeAsBytes(
+        png.buffer.asUint8List(png.offsetInBytes, png.lengthInBytes),
+      );
+      return await LocalDbService.copyImageToAppDir(file.path);
+    } finally {
+      try {
+        await dir.delete(recursive: true);
+      } catch (_) {}
+    }
+  }
+
+  @override
+  State<_LogoCropDialog> createState() => _LogoCropDialogState();
+}
+
+class _LogoCropDialogState extends State<_LogoCropDialog> {
+  /// The box, in the picture's own pixels.
+  late Rect _box;
+
+  /// Square: the box keeps equal sides, for a logo shown in a circle.
+  bool _square = false;
+
+  /// The drag in progress: what it holds, the box when it began, and where
+  /// it began, in the picture's pixels.
+  _CropGrip? _grip;
+  Rect _from = Rect.zero;
+  Offset _start = Offset.zero;
+
+  /// Where a press began in the crop area, and how far it must move before
+  /// it draws a new box (a finger further than the mouse): a tap, or a
+  /// click that slips a pixel, outside the box leaves the box as it is.
+  /// Zero once the draw has begun.
+  Offset _pressedAt = Offset.zero;
+  double _drawSlop = 0;
+
+  MouseCursor _cursor = SystemMouseCursors.precise;
+
+  /// Where the picture is drawn in the crop area, set as the area is laid
+  /// out: what turns the mouse's position into the picture's pixels.
+  Rect _shown = Rect.zero;
+
+  Size get _size => widget.picture.size;
+
+  /// Screen pixels to one of the picture's.
+  double get _scale => _shown.width / _size.width;
+
+  /// The smallest box: 24 screen pixels a side, or the whole picture's
+  /// shorter side if that is less.
+  double get _minSide =>
+      min(min(_size.width, _size.height), 24 / max(_scale, 1e-6));
+
+  Rect _ofPicture(Rect f) => Rect.fromLTRB(
+    f.left * _size.width,
+    f.top * _size.height,
+    f.right * _size.width,
+    f.bottom * _size.height,
+  );
+
+  Rect get _boxOnScreen => Rect.fromLTRB(
+    _shown.left + _box.left * _scale,
+    _shown.top + _box.top * _scale,
+    _shown.left + _box.right * _scale,
+    _shown.top + _box.bottom * _scale,
+  );
+
+  Offset _toPicture(Offset p) =>
+      Offset((p.dx - _shown.left) / _scale, (p.dy - _shown.top) / _scale);
+
+  @override
+  void initState() {
+    super.initState();
+    _box = _ofPicture(widget.picture.logo);
+  }
+
+  @override
+  void dispose() {
+    // Drawn until the box has gone, so freed only now.
+    widget.picture.image.dispose();
+    super.dispose();
+  }
+
+  /// What a press at [p] (in the crop area) takes hold of; null outside the
+  /// box, where a drag draws a new one.
+  _CropGrip? _gripAt(Offset p) {
+    final r = _boxOnScreen;
+    // A small box keeps room inside it to be moved by.
+    final reach = min(10.0, max(4.0, r.shortestSide / 4));
+    final atLeft = (p.dx - r.left).abs() <= reach;
+    final atRight = (p.dx - r.right).abs() <= reach;
+    final atTop = (p.dy - r.top).abs() <= reach;
+    final atBottom = (p.dy - r.bottom).abs() <= reach;
+    final alongX = p.dx > r.left - reach && p.dx < r.right + reach;
+    final alongY = p.dy > r.top - reach && p.dy < r.bottom + reach;
+    if (atTop && atLeft) return _CropGrip.topLeft;
+    if (atTop && atRight) return _CropGrip.topRight;
+    if (atBottom && atLeft) return _CropGrip.bottomLeft;
+    if (atBottom && atRight) return _CropGrip.bottomRight;
+    if (atTop && alongX) return _CropGrip.top;
+    if (atBottom && alongX) return _CropGrip.bottom;
+    if (atLeft && alongY) return _CropGrip.left;
+    if (atRight && alongY) return _CropGrip.right;
+    if (r.contains(p)) return _CropGrip.move;
+    return null;
+  }
+
+  static MouseCursor _cursorFor(_CropGrip? grip) => switch (grip) {
+    _CropGrip.topLeft ||
+    _CropGrip.bottomRight => SystemMouseCursors.resizeUpLeftDownRight,
+    _CropGrip.topRight ||
+    _CropGrip.bottomLeft => SystemMouseCursors.resizeUpRightDownLeft,
+    _CropGrip.top || _CropGrip.bottom => SystemMouseCursors.resizeUpDown,
+    _CropGrip.left || _CropGrip.right => SystemMouseCursors.resizeLeftRight,
+    _CropGrip.move => SystemMouseCursors.move,
+    _ => SystemMouseCursors.precise,
+  };
+
+  void _dragStart(Offset p, ui.PointerDeviceKind? kind) {
+    _grip = _gripAt(p) ?? _CropGrip.draw;
+    _from = _box;
+    _pressedAt = p;
+    _drawSlop = kind == ui.PointerDeviceKind.touch ? kTouchSlop : 4;
+    final at = _toPicture(p);
+    _start = Offset(
+      at.dx.clamp(0.0, _size.width),
+      at.dy.clamp(0.0, _size.height),
+    );
+  }
+
+  void _dragUpdate(Offset p) {
+    final grip = _grip;
+    if (grip == null) return;
+    if (grip == _CropGrip.draw && _drawSlop > 0) {
+      if ((p - _pressedAt).distance < _drawSlop) return;
+      _drawSlop = 0;
+    }
+    setState(() => _box = _dragged(grip, _toPicture(p)));
+  }
+
+  /// The box as the drag holding [grip] leaves it, the mouse now at [at]
+  /// (in the picture's pixels).
+  Rect _dragged(_CropGrip grip, Offset at) {
+    final w = _size.width, h = _size.height, m = _minSide;
+    final d = at - _start;
+    if (grip == _CropGrip.move) return _inside(_from.shift(d));
+    var g = grip;
+    var from = _from;
+    if (g == _CropGrip.draw) {
+      // A new box from where the drag began, out towards the mouse.
+      from = Rect.fromLTWH(_start.dx, _start.dy, 0, 0);
+      final rightward = at.dx >= _start.dx, downward = at.dy >= _start.dy;
+      g = downward
+          ? (rightward ? _CropGrip.bottomRight : _CropGrip.bottomLeft)
+          : (rightward ? _CropGrip.topRight : _CropGrip.topLeft);
+    }
+    final movesLeft =
+        g == _CropGrip.topLeft ||
+        g == _CropGrip.left ||
+        g == _CropGrip.bottomLeft;
+    final movesRight =
+        g == _CropGrip.topRight ||
+        g == _CropGrip.right ||
+        g == _CropGrip.bottomRight;
+    final movesTop =
+        g == _CropGrip.topLeft || g == _CropGrip.top || g == _CropGrip.topRight;
+    final movesBottom =
+        g == _CropGrip.bottomLeft ||
+        g == _CropGrip.bottom ||
+        g == _CropGrip.bottomRight;
+    var l = from.left, t = from.top, r = from.right, b = from.bottom;
+    if (movesLeft) l = max(0.0, min(from.left + d.dx, r - m));
+    if (movesRight) r = min(w, max(from.right + d.dx, l + m));
+    if (movesTop) t = max(0.0, min(from.top + d.dy, b - m));
+    if (movesBottom) b = min(h, max(from.bottom + d.dy, t + m));
+    // A box drawn from the picture's edge (or the grey round it) out past
+    // that edge: the edge stops it, so it grows back the other way to the
+    // smallest box rather than shrinking to nothing.
+    if (grip == _CropGrip.draw) {
+      if (r - l < m) {
+        if (movesRight) {
+          l = max(0.0, r - m);
+        } else {
+          r = min(w, l + m);
+        }
+      }
+      if (b - t < m) {
+        if (movesBottom) {
+          t = max(0.0, b - m);
+        } else {
+          b = min(h, t + m);
+        }
+      }
+    }
+    final box = Rect.fromLTRB(l, t, r, b);
+    if (!_square) return box;
+    // Square: the corner or side opposite the one held stays put.
+    final anchor = switch (g) {
+      _CropGrip.topLeft => Alignment.bottomRight,
+      _CropGrip.topRight => Alignment.bottomLeft,
+      _CropGrip.bottomLeft => Alignment.topRight,
+      _CropGrip.bottomRight => Alignment.topLeft,
+      _CropGrip.top => Alignment.bottomCenter,
+      _CropGrip.bottom => Alignment.topCenter,
+      _CropGrip.left => Alignment.centerRight,
+      _ => Alignment.centerLeft,
+    };
+    final side = switch (g) {
+      _CropGrip.left || _CropGrip.right => box.width,
+      _CropGrip.top || _CropGrip.bottom => box.height,
+      _ => max(box.width, box.height),
+    };
+    return _squared(box, anchor, side);
+  }
+
+  /// [box] made a square of [side], its [anchor] point where it was, no
+  /// bigger than the picture has room for, and inside the picture.
+  Rect _squared(Rect box, Alignment anchor, double side) {
+    final w = _size.width, h = _size.height;
+    final p = anchor.withinRect(box);
+    if (anchor.x != 0 && anchor.y != 0) {
+      // A corner stays put: as large as there is room for from it.
+      final roomX = anchor.x < 0 ? w - p.dx : p.dx;
+      final roomY = anchor.y < 0 ? h - p.dy : p.dy;
+      side = min(side, min(roomX, roomY));
+    } else {
+      side = min(side, min(w, h));
+    }
+    return _inside(
+      Rect.fromLTWH(
+        p.dx - (anchor.x + 1) / 2 * side,
+        p.dy - (anchor.y + 1) / 2 * side,
+        side,
+        side,
+      ),
+    );
+  }
+
+  /// [box] moved, not resized, to lie inside the picture.
+  Rect _inside(Rect box) {
+    final w = _size.width, h = _size.height;
+    var dx = 0.0, dy = 0.0;
+    if (box.left < 0) {
+      dx = -box.left;
+    } else if (box.right > w) {
+      dx = w - box.right;
+    }
+    if (box.top < 0) {
+      dy = -box.top;
+    } else if (box.bottom > h) {
+      dy = h - box.bottom;
+    }
+    return box.shift(Offset(dx, dy));
+  }
+
+  void _setSquare(bool on) {
+    if (on == _square) return;
+    setState(() {
+      _square = on;
+      if (on) {
+        _box = _squared(_box, Alignment.center, max(_box.width, _box.height));
+      }
+    });
+  }
+
+  /// [box] as the new box: made square round its middle in Square.
+  void _setBox(Rect box) => setState(
+    () => _box = _square
+        ? _squared(box, Alignment.center, max(box.width, box.height))
+        : box,
+  );
+
+  void _save() => Navigator.pop(
+    context,
+    Rect.fromLTRB(
+      _box.left / _size.width,
+      _box.top / _size.height,
+      _box.right / _size.width,
+      _box.bottom / _size.height,
+    ),
+  );
+
+  Widget _shapeChip(String label, bool on, VoidCallback onTap) => MouseRegion(
+    cursor: SystemMouseCursors.click,
+    child: GestureDetector(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        decoration: BoxDecoration(
+          color: on ? AppColors.primary : Colors.white,
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(
+            color: on ? AppColors.primary : const Color(0xFFD8D8DC),
+          ),
+        ),
+        child: Text(
+          label,
+          style: GoogleFonts.inter(
+            fontSize: 12,
+            fontWeight: FontWeight.w600,
+            color: on ? Colors.white : AppColors.textDark,
+          ),
+        ),
+      ),
+    ),
+  );
+
+  Widget _previewOf(String label, Widget child) => Column(
+    mainAxisSize: MainAxisSize.min,
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Text(
+        label,
+        style: GoogleFonts.inter(
+          fontSize: 11.5,
+          fontWeight: FontWeight.w600,
+          color: AppColors.textMuted,
+        ),
+      ),
+      const SizedBox(height: 6),
+      child,
+    ],
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final image = widget.picture.image;
+    // The box in the copy drawn here.
+    final kx = image.width / _size.width, ky = image.height / _size.height;
+    final kept = Rect.fromLTRB(
+      _box.left * kx,
+      _box.top * ky,
+      _box.right * kx,
+      _box.bottom * ky,
+    );
+    // Smaller on a short screen, so Save stays in view.
+    final areaHeight = (MediaQuery.sizeOf(context).height - 430).clamp(
+      200.0,
+      360.0,
+    );
+    return Focus(
+      autofocus: true,
+      // Enter saves, unless a button has been tabbed to: that button then
+      // takes it, so Enter on Cancel cancels.
+      onKeyEvent: (node, event) {
+        if (event is! KeyDownEvent ||
+            !node.hasPrimaryFocus ||
+            (event.logicalKey != LogicalKeyboardKey.enter &&
+                event.logicalKey != LogicalKeyboardKey.numpadEnter)) {
+          return KeyEventResult.ignored;
+        }
+        _save();
+        return KeyEventResult.handled;
+      },
+      child: AlertDialog(
+        backgroundColor: Colors.white,
+        surfaceTintColor: Colors.transparent,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+        ),
+        title: Text(
+          'Crop logo',
+          style: GoogleFonts.manrope(
+            fontSize: 18,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+        content: SizedBox(
+          width: 620,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                'Drag the box or its corners to keep just the logo. '
+                'What is outside the box is cut off.',
+                style: GoogleFonts.inter(
+                  fontSize: 13,
+                  height: 1.4,
+                  color: AppColors.textMuted,
+                ),
+              ),
+              const SizedBox(height: 12),
+              Container(
+                height: areaHeight,
+                decoration: BoxDecoration(
+                  color: const Color(0xFFF2F2F4),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: LayoutBuilder(
+                  builder: (context, c) {
+                    // The picture as large as fits, with room round it
+                    // for the grips on its edges.
+                    final area = Offset.zero & Size(c.maxWidth, c.maxHeight);
+                    final fit = area.deflate(14);
+                    final s = min(
+                      fit.width / _size.width,
+                      fit.height / _size.height,
+                    );
+                    _shown = Rect.fromCenter(
+                      center: fit.center,
+                      width: _size.width * s,
+                      height: _size.height * s,
+                    );
+                    return MouseRegion(
+                      cursor: _cursor,
+                      onHover: (e) {
+                        final cursor = _cursorFor(_gripAt(e.localPosition));
+                        if (cursor != _cursor) {
+                          setState(() => _cursor = cursor);
+                        }
+                      },
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        dragStartBehavior: DragStartBehavior.down,
+                        // Not a touchpad's two-finger scroll: that moved
+                        // the box, or drew a new one. Its clicks and
+                        // click-drags come as the mouse.
+                        supportedDevices: const {
+                          ui.PointerDeviceKind.mouse,
+                          ui.PointerDeviceKind.touch,
+                          ui.PointerDeviceKind.stylus,
+                          ui.PointerDeviceKind.invertedStylus,
+                        },
+                        onPanStart: (d) =>
+                            _dragStart(d.localPosition, d.kind),
+                        onPanUpdate: (d) => _dragUpdate(d.localPosition),
+                        onPanEnd: (_) => _grip = null,
+                        onPanCancel: () => _grip = null,
+                        child: CustomPaint(
+                          size: area.size,
+                          painter: _LogoCropPainter(
+                            image,
+                            _shown,
+                            _boxOnScreen,
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  _shapeChip('Free', !_square, () => _setSquare(false)),
+                  const SizedBox(width: 6),
+                  _shapeChip('Square', _square, () => _setSquare(true)),
+                  const Spacer(),
+                  TextButton(
+                    onPressed: () =>
+                        _setBox(_ofPicture(widget.picture.logo)),
+                    child: Text(
+                      'Fit to logo',
+                      style: GoogleFonts.inter(fontSize: 12.5),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () => _setBox(Offset.zero & _size),
+                    child: Text(
+                      'Whole picture',
+                      style: GoogleFonts.inter(fontSize: 12.5),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  _previewOf(
+                    'On the bill',
+                    Container(
+                      width: 220,
+                      height: 56,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 8,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(color: const Color(0xFFE0E0E4)),
+                      ),
+                      child: CustomPaint(
+                        painter: _LogoKeptPainter(image, kept),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 20),
+                  _previewOf(
+                    'Profile',
+                    // As the round logo in Settings and on the top bar
+                    // shows it.
+                    Container(
+                      width: 56,
+                      height: 56,
+                      padding: const EdgeInsets.all(28 * 0.3),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        shape: BoxShape.circle,
+                        border: Border.all(color: const Color(0xFFE5E5E5)),
+                      ),
+                      child: CustomPaint(
+                        painter: _LogoKeptPainter(image, kept),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: Text('Cancel', style: GoogleFonts.inter(fontSize: 13)),
+          ),
+          FilledButton(
+            onPressed: _save,
+            style: FilledButton.styleFrom(
+              backgroundColor: AppColors.primary,
+            ),
+            child: Text(
+              'Save',
+              style: GoogleFonts.inter(
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// The crop box's picture, with what's outside the box dimmed and grips on
+/// its corners and sides.
+class _LogoCropPainter extends CustomPainter {
+  _LogoCropPainter(this.image, this.shown, this.box);
+
+  final ui.Image image;
+
+  /// Where the picture is drawn, and the box, both on screen.
+  final Rect shown;
+  final Rect box;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    // Squares behind the picture show where it is see-through.
+    canvas.save();
+    canvas.clipRect(shown);
+    canvas.drawRect(shown, Paint()..color = Colors.white);
+    final check = Paint()..color = const Color(0xFFE4E4E8);
+    const cell = 8.0;
+    var odd = false;
+    for (var y = shown.top; y < shown.bottom; y += cell) {
+      for (
+        var x = shown.left + (odd ? cell : 0);
+        x < shown.right;
+        x += 2 * cell
+      ) {
+        canvas.drawRect(Rect.fromLTWH(x, y, cell, cell), check);
+      }
+      odd = !odd;
+    }
+    canvas.restore();
+    canvas.drawImageRect(
+      image,
+      Rect.fromLTWH(0, 0, image.width.toDouble(), image.height.toDouble()),
+      shown,
+      Paint()..filterQuality = FilterQuality.medium,
+    );
+    // What's cut off, dimmed.
+    canvas.drawPath(
+      Path()
+        ..fillType = PathFillType.evenOdd
+        ..addRect(shown)
+        ..addRect(box),
+      Paint()..color = const Color(0x8C000000),
+    );
+    // The box: white edged in dark, so it shows on light and dark alike.
+    canvas.drawRect(
+      box.inflate(1),
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1
+        ..color = AppColors.primary,
+    );
+    canvas.drawRect(
+      box,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.5
+        ..color = Colors.white,
+    );
+    final fill = Paint()..color = Colors.white;
+    final edge = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.2
+      ..color = AppColors.primary;
+    for (final p in [
+      box.topLeft,
+      box.topCenter,
+      box.topRight,
+      box.centerRight,
+      box.bottomRight,
+      box.bottomCenter,
+      box.bottomLeft,
+      box.centerLeft,
+    ]) {
+      final grip = Rect.fromCenter(center: p, width: 9, height: 9);
+      canvas.drawRect(grip, fill);
+      canvas.drawRect(grip, edge);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_LogoCropPainter old) =>
+      old.image != image || old.shown != shown || old.box != box;
+}
+
+/// The part of the picture the box keeps, drawn whole and centred in the
+/// space given, as a bill or the round logo shows it.
+class _LogoKeptPainter extends CustomPainter {
+  _LogoKeptPainter(this.image, this.part);
+
+  final ui.Image image;
+
+  /// In the picture's own pixels.
+  final Rect part;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (part.width <= 0 || part.height <= 0) return;
+    final s = min(size.width / part.width, size.height / part.height);
+    canvas.drawImageRect(
+      image,
+      part,
+      Rect.fromCenter(
+        center: Offset(size.width / 2, size.height / 2),
+        width: part.width * s,
+        height: part.height * s,
+      ),
+      Paint()..filterQuality = FilterQuality.medium,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_LogoKeptPainter old) =>
+      old.image != image || old.part != part;
 }
